@@ -1,0 +1,27 @@
+/// What root search looks through: applications, commands and power actions alike.
+namespace cae
+
+/// One thing root search can find. Kept in memory for as long as Caedes runs, so it holds no more
+/// than searching and showing a row needs.
+@derive(Eq)
+pub struct Entry {
+    /// Stable, and prefixed by its source: `app:ID`, `cmd:NAME` or `power:OP`.
+    pub id: str
+    pub title: str
+    /// Quiet text after the title, such as a generic name.
+    pub subtitle: str = ""
+    pub icon: Icon = .None
+    /// `Application`, `Command` or `System`.
+    pub kind: str = ""
+    /// More words that find it, separated by spaces.
+    pub keywords: str = ""
+}
+
+/// How often and how recently an entry was opened.
+@derive(Eq)
+pub struct Use {
+    pub id: str
+    pub count: u32
+    /// Seconds since 1970.
+    pub last: u64
+}

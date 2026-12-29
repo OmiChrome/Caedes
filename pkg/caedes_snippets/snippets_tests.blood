@@ -1,0 +1,139 @@
+/// The screen and the file, in a real temporary folder.
+namespace cae.snippets
+
+priv const NOW: u64 = 1798200305
+
+priv fn some() -> Vec<Snippet> {
+    [
+        Snippet { name: "Signature", text: "Kind regards,\nYour name", keyword: ";s" }
+        Snippet { name: "address", text: "name@example.com on {date}" }
+        Snippet { name: "Ticket", text: "Id {uuid}", keyword: "id" }
+    ]
+}
+
+priv fn store(all: Vec<Snippet>) needs { std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    change({ _ => {
+        let text = ""
+        for s in all {
+            text = put(text, .None, s)?
+        }
+        text
+    } })?
+}
+
+priv fn screen(all: Vec<Snippet>) -> Snippets { Snippets.new(all, [], NOW, 0, "copied") }
+
+priv fn form(c: Snippets, query: str) -> cae.Form fails { cae.Failed } {
+    c.view(query).form ?? fail cae.Failed { what: "no form" }
+}
+
+/// Type into a form's row the way the panel does.
+priv fn fill_in(mut c: Snippets, row: str, text: str) {
+    assert c.run("use", row, "") == .Refresh
+    assert c.run("save", row, text) == .Refresh
+}
+
+/// Do what `run` asked for.
+priv fn act(mut c: Snippets, action: str, item: str) -> cae.Effect needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { cae.Failed } {
+    match c.run(action, item, "") {
+        .Perform { action: a, item: i, value } => c.perform(a, i, value)?
+        e => e.clone()
+    }
+}
+
+test "a change by hand is never written over" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "caedes-snippets")?
+        let root = dir.path().clone()
+        defer dir.close() ?? ()
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        store(some())?
+        let c = screen(some())
+        let _ = c.run("edit", "snip:Signature", "")
+        fill_in(mut c, "text", "From the form")
+        let by_hand = std.sys.Fs.read_text(path()?)?.replace("Kind regards", "By hand")
+        std.sys.write_text(path()?, by_hand)?
+        // Refused each time, and the form keeps what was typed.
+        for _ in 0..2 {
+            assert (try act(mut c, "use", "save")) is .Err(e) && e.what.starts_with("Signature was changed in the file")
+            assert std.sys.Fs.read_text(path()?)? == by_hand
+            assert form(c, "")?.rows[1].control == .Field("From the form")
+        }
+        assert c.run("use", "cancel", "") == .Query("") && c.run("use", "snip:Signature", "") == .Paste("By hand,\nYour name")
+        // Deleting asks about what the user saw, too.
+        let stale = screen(some())
+        assert (try act(mut stale, "delete", "snip:Signature")).is_err()
+        assert std.sys.Fs.read_text(path()?)? == by_hand
+        // Another snippet can still be changed.
+        let _ = c.run("edit", "snip:Ticket", "")
+        fill_in(mut c, "text", "new")
+        assert act(mut c, "use", "save")? == .Query("") && load().0[2].text == "new"
+        // One that is gone from the file is added again rather than lost.
+        let _ = c.run("edit", "snip:Ticket", "")
+        fill_in(mut c, "text", "newer")
+        store([])?
+        assert act(mut c, "use", "save")? == .Query("") && load().0.len() == 1 && load().0[0].text == "newer"
+    }
+}
+
+priv const HAND: str = r#"# head
+version = 1 # kept
+
+# The one I use most
+[[snippets]]
+name = 'Greeting'   # how it is called
+text = """
+Hello,
+I am "Your name"."""
+colour = "red"
+
+[snippets.more]
+seen = 3
+
+[other]
+x = [1, # a
+ 2]
+
+[[snippets]]
+name = 5
+text = "lost?"
+# after
+
+# of b
+[[snippets]]
+# inside
+name = "Mail"
+keyword = ";m"
+text = "name@example.com"
+
+# foot"#
+
+test "nothing changes in the file but what was asked for" {
+    let (all, bad) = read(HAND)?
+    let hello = Snippet { name: "Greeting", text: "Hello,\nI am \"Your name\"." }
+    let mail = Snippet { name: "Mail", text: "name@example.com", keyword: ";m" }
+    assert all == [hello.clone(), mail.clone()] && bad == ["Snippet 2 has no name."]
+    let new = Snippet { name: "Bye", text: "a\nb\\", keyword: ";b" }
+    let changed = put(HAND, .Some(hello.clone()), new)?
+    assert changed == HAND.replace("'Greeting'", "\"Bye\"").replace("\"\"\"\nHello,\nI am \"Your name\".\"\"\"", "\"\"\"\na\nb\\\\\"\"\"").replace("colour = \"red\"\n", "colour = \"red\"\nkeyword = \";b\"\n")
+    // What stood in the first snippet goes with it, and only the comment right above.
+    let less = drop(changed, new)?
+    assert less.starts_with("# head\nversion = 1 # kept\n\n[other]\nx = [1") && read(less)?.0 == [mail.clone()]
+    assert drop(HAND, mail)? == HAND.replace("# of b\n[[snippets]]\n# inside\nname = \"Mail\"\nkeyword = \";m\"\ntext = \"name@example.com\"\n\n", "")
+    let more = put(HAND, .None, new)?
+    assert more.starts_with(HAND) && read(more)?.0 == [hello, mail, new]
+}
+
+test "places are filled in" {
+    let clip = "{date} copied"
+    for (text, want) in [
+        ("", ""), ("On {date} at {time}: {clipboard}!", "On 2026-12-25 at 12:05: {date} copied!"), ("a{cursor}b{uuid}", "abID"), ("{{date}}", "{2026-12-25}")
+        // What means nothing to us is only text.
+        ("{name} { date } {Date} {date", "{name} { date } {Date} {date"), ("\\{date} \\{x}\\", "{date} \\{x}\\"), ("\u{e9}{time}\u{e9}", "\u{e9}12:05\u{e9}")
+    ] {
+        assert expand(text, NOW, 0, clip, "ID") == want
+    }
+    assert expand("{date} {time}", NOW, 43200, "", "") == "2026-12-26 00:05" && expand("{date} {time}", 0, -3600, "", "") == "1969-12-31 23:00"
+    let huge = expand(std.text.repeat("{clipboard}", 5000), NOW, 0, std.text.repeat("x", 1048576), "")
+    assert huge.len() < MAX_FILLED + 65536 && huge.ends_with("{clipboard}")
+}

@@ -1,0 +1,74 @@
+/// What Plasma tells us: the shortcut, the tray icon, and requests that were refused.
+namespace cae.app
+
+/// A tray icon that is clicked takes the focus from the panel first, which closes it. A click this
+/// soon after that meant to close it, not to open it again.
+priv const SAME_CLICK_NS: u64 = 300000000
+
+/// Tries to reach a lost bus after 2, 4, 8, 16 and 32 seconds, then only when the panel opens: a timer
+/// that never ended would wake the computer all day.
+priv const TRIES: u32 = 5
+
+/// Connect, and put up the shortcut and the tray icon. Without a bus Caedes still works through
+/// `caedes toggle`.
+pub fn App.connect(mut a: App) needs { World } {
+    a.offline = (try cae.bus.Raw.open(cae.bus.SESSION)).is_err()
+    if a.offline {
+        a.try_later()
+    } else {
+        a.join()
+    }
+}
+
+priv fn App.try_later(mut a: App) needs { cae.bus.Raw } {
+    a.offline = true
+    if a.tries < TRIES {
+        a.tries += 1
+        cae.bus.Raw.wake(1000 << a.tries.to_i32())
+    }
+}
+
+/// Take in one message from the bus.
+pub fn App.hear(mut a: App, mut m: cae.bus.Message, now: u64) needs { World } {
+    if m.kind == .Wake {
+        if a.offline {
+            a.connect()
+        }
+        return
+    }
+    if m.bus == cae.bus.SESSION {
+        if m.kind == .Gone { return a.try_later() }
+        // Only now is it sure that the bus let us in: opening does not wait for its answer.
+        a.tries = 0
+    }
+    if cae.keys.handle(mut m) is .Some(h) {
+        match h {
+            .Pressed => a.hope(try a.toggle(now))
+            .Taken { by } => a.taken(by)
+            .Set { shortcut } => a.holds(shortcut)
+            .Back => a.join()
+            .Failed { what } => a.tell(what)
+        }
+    }
+    if cae.tray.handle(m) is .Some(asked) {
+        match asked {
+            .Toggle => {
+                if now - a.lost_at > SAME_CLICK_NS {
+                    a.hope(try a.toggle(now))
+                }
+            }
+            .Settings => a.hope(try a.visit(.Settings, now))
+            .Refresh => a.reload(ALL)
+            .OpenConfig => a.carry_out(.OpenUri(cae.config.path() ?? ""), now)
+            .Quit => a.carry_out(.Quit, now)
+        }
+    }
+    if cae.keys.refused(mut m) is .Some(f) {
+        a.tell(f.what)
+    }
+    // The panel closed when the request went out, so it comes back to say what went wrong.
+    if cae.power.handle(mut m) is .Some(f) {
+        a.hope(try a.show(now))
+        a.tell(f.what)
+    }
+}

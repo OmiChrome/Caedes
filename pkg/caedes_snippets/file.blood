@@ -1,0 +1,217 @@
+/// `snippets.toml`, which the user may also edit by hand: only the snippet that changes is touched.
+namespace cae.snippets
+
+@derive(Eq)
+pub struct Snippet {
+    /// Unique, one line, not empty.
+    pub name: str
+    pub text: str
+    /// A short word that finds it at once; may be empty.
+    pub keyword: str = ""
+}
+
+pub const MAX_SNIPPETS: u64 = 1000
+/// Bytes of one snippet's text, of a name, and of the whole file.
+pub const MAX_TEXT: u64 = 65536
+pub const MAX_NAME: u64 = 200
+pub const MAX_FILE: u64 = 2097152
+/// Most warnings kept; a file of nonsense should not fill the memory with them.
+const MAX_WARNINGS: u64 = 20
+
+/// Where the file is, whether it exists or not.
+pub fn path() -> str needs { std.sys.Env } fails { cae.Failed } {
+    "${cae.file.folder("XDG_CONFIG_HOME", ".config")?}/snippets.toml"
+}
+
+/// The snippets in the file's order, and what is wrong in it. No file means none, without a warning.
+pub fn load() -> (Vec<Snippet>, Vec<str>) needs { std.sys.Fs, std.sys.Env } {
+    try { read(cae.file.read(path()?, "snippets file", MAX_FILE)?)? } catch { e => ([], [e.what]) }
+}
+
+/// Read the file, let `edit` change its text, and write it back.
+fn change(edit: str -> str fails E) needs { std.sys.Fs, std.sys.Env } fails { cae.Failed, E } {
+    cae.file.change(path()?, "snippets file", MAX_FILE, edit)?
+}
+
+/// One `[[snippets]]` of the file.
+struct Block {
+    snippet: Snippet
+    /// Why it can't be used, or empty.
+    fault: str
+    /// Its header, and the entry after its last one.
+    under: u64
+    end: u64
+}
+
+/// The usable snippets, and a warning for each of the others.
+fn read(text: str) -> (Vec<Snippet>, Vec<str>) fails { cae.Failed } {
+    let (_, blocks) = blocks(text)?
+    let all: Vec<Snippet> = []
+    let bad: Vec<str> = []
+    for i in 0..blocks.len() {
+        if blocks[i].fault.is_empty() {
+            all.push(blocks[i].snippet.clone())
+        } else if bad.len() < MAX_WARNINGS {
+            bad.push("Snippet ${i + 1} ${blocks[i].fault}.")
+        } else if bad.len() == MAX_WARNINGS {
+            bad.push("There are more mistakes.")
+        }
+    }
+    (all, bad)
+}
+
+priv fn blocks(text: str) -> (cae.toml.Doc, Vec<Block>) fails { cae.Failed } {
+    let doc = try { cae.toml.parse(text)? } catch {
+        e => fail cae.Failed { what: "The snippets file has a mistake in line ${e.line}: ${e.why}. Please fix it there." }
+    }
+    let out: Vec<Block> = []
+    let names: Set<str> = Set.new()
+    let at: u64 = 0
+    for h in 0..doc.headers.len() {
+        let name: view str = doc.headers[h].name
+        let mine = name == "snippets"
+        let b = Block { snippet: Snippet { name: "", text: "" }, fault: "", under: h, end: 0 }
+        while at < doc.entries.len() && doc.entries[at].under == h {
+            let e: view cae.toml.Entry = doc.entries[at]
+            at += 1
+            if name.is_empty() && (e.key == "snippets" || e.key.starts_with("snippets.")) {
+                fail by_hand()
+            }
+            match e.value {
+                .Text(v) if e.key == "name" => b.snippet.name = v.clone()
+                .Text(v) if e.key == "text" => b.snippet.text = v.clone()
+                .Text(v) if e.key == "keyword" => b.snippet.keyword = v.clone()
+                _ => if e.key == "keyword" { b.fault = "has a keyword that is not text" }
+            }
+        }
+        b.end = at
+        if !mine {
+            // A table inside a snippet, such as [snippets.more], belongs to it.
+            if name.starts_with("snippets.") && !out.is_empty() {
+                out[out.len() - 1].end = at
+            }
+            continue
+        }
+        if !doc.headers[h].many {
+            fail by_hand()
+        }
+        let wrong = fault(b.snippet)
+        if !wrong.is_empty() {
+            b.fault = wrong
+        } else if b.fault.is_empty() && names.contains(b.snippet.name) {
+            b.fault = "has the name of an earlier one"
+        } else if b.fault.is_empty() && names.len() == MAX_SNIPPETS {
+            b.fault = "is one too many: there can be $MAX_SNIPPETS"
+        } else if b.fault.is_empty() {
+            names.insert(b.snippet.name.clone())
+        }
+        out.push(b)
+    }
+    (doc, out)
+}
+
+priv fn by_hand() -> cae.Failed {
+    cae.Failed { what: "In the snippets file, each snippet must be written under its own [[snippets]] line. Please fix it there." }
+}
+
+/// What is wrong with a snippet, to follow `Snippet N` or `The snippet`, or nothing.
+fn fault(s: Snippet) -> str {
+    if s.name.trim().is_empty() {
+        return "has no name"
+    }
+    if s.name.len() > MAX_NAME {
+        return "has a name longer than $MAX_NAME bytes"
+    }
+    for b in std.bytes.of_str(s.name) {
+        if b < ' ' || b == 127 {
+            return "has a name with unusual characters"
+        }
+    }
+    if s.text.is_empty() {
+        return "has no text"
+    }
+    if s.text.len() > MAX_TEXT { "is longer than 64 KB" } else { "" }
+}
+
+/// The text with `new` in place of `old`, or after all others if `old` is `.None` or no longer there.
+fn put(text: str, old: Option<Snippet>, new: Snippet) -> str fails { cae.Failed } {
+    let (doc, all) = blocks(text)?
+    let place: Option<u64> = .None
+    let used: u64 = 0
+    for i in 0..all.len() {
+        let s: view Snippet = all[i].snippet
+        if !all[i].fault.is_empty() {
+            continue
+        }
+        used += 1
+        if old is .Some(o) && s.name == o.name {
+            same(s, o)?
+            place = .Some(i)
+        } else if s.name == new.name {
+            fail cae.Failed { what: "There is already a snippet named ${new.name}." }
+        } else if !new.keyword.is_empty() && s.keyword == new.keyword && !(old is .Some(o) && o.keyword == new.keyword) {
+            fail cae.Failed { what: "${new.keyword} is already the keyword of ${s.name}." }
+        }
+    }
+    let out = text.clone()
+    if place is .Some(i) {
+        let was: view Snippet = all[i].snippet
+        for (key, before, after) in [("name", was.name.clone(), new.name.clone()), ("text", was.text.clone(), new.text.clone()), ("keyword", was.keyword.clone(), new.keyword.clone())] {
+            if before == after {
+                continue
+            }
+            // Places move with each change, so they are read anew.
+            let now = try { cae.toml.parse(out)? } catch { _ => fail by_hand() }
+            out = now.set(out, all[i].under, key, cae.toml.quote(after))
+        }
+    } else {
+        if used == MAX_SNIPPETS {
+            fail cae.Failed { what: "There can be $MAX_SNIPPETS snippets. Delete one first." }
+        }
+        let gap = if out.is_empty() || out.ends_with("\n\n") { "" } else if out.ends_with("\n") { "\n" } else { "\n\n" }
+        let word = if new.keyword.is_empty() { "" } else { "keyword = ${cae.toml.quote(new.keyword)}\n" }
+        out.push("$gap[[snippets]]\nname = ${cae.toml.quote(new.name)}\n${word}text = ${cae.toml.quote(new.text)}\n")
+    }
+    let _ = doc
+    // Nothing is written that would not be read back.
+    let (there, _) = read(out)?
+    if !there.contains(new) {
+        fail cae.Failed { what: "This would lose part of the snippets file. Please change it there by hand." }
+    }
+    out
+}
+
+/// Fails unless the file still holds the snippet the user saw.
+priv fn same(there: Snippet, seen: Snippet) fails { cae.Failed } {
+    if there != seen {
+        fail cae.Failed { what: "${seen.name} was changed in the file meanwhile, so nothing was saved. Look at it again first." }
+    }
+}
+
+/// The text without this snippet and the comments right above it. Those after it stay.
+fn drop(text: str, s: Snippet) -> str fails { cae.Failed } {
+    let (doc, all) = blocks(text)?
+    for b in all {
+        if !b.fault.is_empty() || b.snippet.name != s.name {
+            continue
+        }
+        same(b.snippet, s)?
+        let from = doc.headers[b.under].start
+        while from > 0 {
+            let above = from - 1
+            while above > 0 && text.byte(above - 1) != '\n' {
+                above -= 1
+            }
+            if !text[above..from].trim().starts_with("#") {
+                break
+            }
+            from = above
+        }
+        let to = cae.toml.line_end(text, doc.entries[b.end - 1].to)
+        if text[to..text.len()].starts_with("\n") && (from == 0 || text[0..from].ends_with("\n\n")) {
+            to += 1
+        }
+        return "${text[0..from]}${text[to..text.len()]}"
+    }
+    text.clone()
+}

@@ -1,0 +1,70 @@
+/// Filling in the places of a snippet, such as `{date}`.
+/// After src/server/src/services/snippet/snippet-expander.hpp by the Vicinae contributors, GPL-3.0. Unlike
+/// there, braces and backslashes that mean nothing to us stay as they are, so that code can be a snippet.
+namespace cae.snippets
+
+const PLACES: [str; 5] = ["{date}", "{time}", "{clipboard}", "{uuid}", "{cursor}"]
+
+/// Bytes the filled-in text may reach. A `{clipboard}` that would go past it stays unfilled.
+pub const MAX_FILLED: u64 = 4194304
+
+/// Fills in {date}, {time}, {clipboard}, {uuid} and {cursor}, each once: braces in the clipboard mean
+/// nothing. `now` is seconds since 1970, `offset` the seconds the local time is ahead of UTC. A backslash
+/// before a place keeps it as it is written.
+pub fn expand(text: str, now: u64, offset: i32, clipboard: str, uuid: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    loop {
+        let open = text.find_from("{", at) ?? break
+        at = open + 1
+        let place = ""
+        for p in PLACES {
+            if std.text.matches_at(text, open, p) {
+                place = p.clone()
+            }
+        }
+        if place.is_empty() {
+            continue
+        }
+        at = open + place.len()
+        if open > from && text.byte(open - 1) == '\\' {
+            out.push(text[from..open - 1])
+            from = open
+            continue
+        }
+        out.push(text[from..open])
+        from = at
+        match place {
+            "{date}" => out.push(date(now, offset))
+            "{time}" => out.push(time(now, offset))
+            "{uuid}" => out.push(uuid)
+            "{clipboard}" => if out.len() + clipboard.len() <= MAX_FILLED { out.push(clipboard) } else { from = open }
+            // Putting the cursor there after pasting is a later feature; for now the place just goes.
+            _ => {}
+        }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+const DAY: i64 = 86400
+
+/// Seconds since 1970 on the user's clock, kept before the year 10000.
+priv fn local(now: u64, offset: i32) -> i64 {
+    std.num.min(now, 253402214400).to_i64() + offset.to_i64()
+}
+
+/// `2026-12-25`, as in the reference.
+priv fn date(now: u64, offset: i32) -> str {
+    let d = std.time.civil_from_days(std.i64.div_floor(local(now, offset), DAY))
+    "${d.year}-${two(d.month.to_i64())}-${two(d.day.to_i64())}"
+}
+
+/// `09:05`.
+priv fn time(now: u64, offset: i32) -> str {
+    let s = std.i64.rem_floor(local(now, offset), DAY)
+    "${two(s / 3600)}:${two(s / 60 % 60)}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }

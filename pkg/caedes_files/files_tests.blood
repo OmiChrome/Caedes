@@ -1,0 +1,285 @@
+/// The index, the search and the screen on real folders, each test in a temporary folder of its own.
+namespace cae.files
+
+/// A temporary folder with a home folder in it that has these files, and the index and the history beside it.
+priv fn place(files: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let t = std.test.TempDir.new_in("/tmp", "caedes-files")?.keep()
+    std.sys.Env.Test.set("HOME", "$t/house")
+    std.sys.Env.Test.set("XDG_CACHE_HOME", "$t/cache")
+    std.sys.Env.Test.set("XDG_DATA_HOME", "$t/data")
+    std.sys.Fs.make_dir_all("$t/house")?
+    for f in files {
+        put("$t/house/$f")?
+    }
+    t
+}
+
+priv fn put(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, "x")?
+}
+
+/// Every path in the index from the home folder on, sorted.
+priv fn listed() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { Broken, cae.Failed } {
+    let fd = std.sys.Fs.open(index_file()?, .Read) ?? fail Broken {}
+    defer std.sys.Fs.close_quiet(move fd)
+    let r = Reader { end: read_foot(fd, home_dir())?.size }
+    let out: Vec<str> = []
+    while r.read_block(fd)? is .Some(k) {
+        for i in 0..k.count {
+            let folder = k.folder(r.bytes)?
+            out.push(if folder.is_empty() { k.spelling(r.bytes, i)? } else { "$folder/${k.spelling(r.bytes, i)?}" })
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn titles(f: Files) -> Vec<str> {
+    [shown(base(r.path)) for r in f.rows]
+}
+
+priv fn found(query: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let f = Files.new(1700000000, 0)
+    f.look(query)
+    titles(f)
+}
+
+/// Trust every time, also that of a moment ago.
+priv const ALL: i64 = -3600000000000
+
+@overflow(wrap)
+priv fn roll(mut r: u64, n: u64) -> u64 {
+    r = r * 6364136223846793005 + 1442695040888963407
+    (r >> 33) % n
+}
+
+test "the index holds what the user made, and not what programs keep" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let t = place([
+            "notes.txt", "Work/Budget Report.ods", "Work/Études/été.md", "go/pkg/mod.go", "go/src/main.go", ".secret/key", "Work/.hidden",
+            "app/node_modules/left/index.js", "app/x.noindex/y", "snap/thing/a", "deep/snap/b", "tagged/data.bin", "Cache/Cache_Data/f_1",
+            "Other/Cache_Data/f_2", "two\nlines \u{1b}[31m.txt", "exe\u{202e}txt.scr",
+        ])?
+        std.sys.write_text("$t/house/tagged/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")?
+        std.sys.Fs.make_dir_all("$t/house/empty")?
+        for (to, link) in [(".", "app/loop"), ("..", "app/up"), ("/", "root"), ("missing", "broken")] {
+            std.sys.Fs.symlink(to, "$t/house/$link")?
+        }
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$t/house").join([98u8, 0xff, 100]), .CreateNew, 0o600)?)?
+        let _ = scan(FRESH)?
+        assert listed()? == [
+            "Cache", "Cache/Cache_Data", "Other", "Other/Cache_Data", "Other/Cache_Data/f_2", "Work", "Work/Budget Report.ods", "Work/Études",
+            "Work/Études/été.md", "app", "deep", "deep/snap", "deep/snap/b", "empty", "exe\u{202e}txt.scr", "go", "go/pkg", "go/src",
+            "go/src/main.go", "notes.txt", "snap", "tagged", "two\nlines \u{1b}[31m.txt",
+        ]
+        assert std.sys.Fs.stat("$t/cache/caedes/files")?.mode & 0o777 == 0o600
+        // Nothing half done stays behind.
+        assert std.sys.Fs.list("$t/cache/caedes")?.len() == 2
+        assert found("exe") == ["exe\u{fffd}txt.scr"]
+        for (slip, count) in [("ntoes", 1u64), ("mian", 1), ("noxes", 1), ("budhget", 1), ("bdget", 1), ("bzdgzt", 0), ("vudget", 0)] {
+            assert found(slip).len() == count
+        }
+        let f = Files.new(1700000000, 0)
+        f.look("two lines")
+        let i = f.view("").sections[0].items[0].clone()
+        assert i.title == "two lines  [31m.txt" && i.marks == 0b111110111
+        assert f.perform("open", i.id, "")? == .OpenUri("file://$t/house/two%0Alines%20%1B%5B31m.txt")
+        // Read back from the history, line break and all.
+        f.look("")
+        assert f.view("").sections[0].items[0].id == i.id
+        std.sys.Fs.remove_tree(t)?
+    }
+}
+
+test "folders that did not change are taken over, the others read again" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let t = place(["old/Ä1.txt", "old/in/two.txt", "new/three.txt", "gone/four.txt"])?
+        // More than one block holds.
+        for i in 0..1500 {
+            put("$t/house/many/${"Long Name ".repeat(4)}$i.txt")?
+        }
+        assert scan(ALL)? == 6
+        let index = index_file()?
+        let first = listed()?
+        assert first.len() == 1509 && found("name 1499").len() == 1
+        // Nothing changed: the same file, but with a new time.
+        std.sys.Fs.set_times(index, .Omit, .At(std.time.Timestamp { ns: 1700000000000000000 }))?
+        let was = std.sys.Fs.stat(index)?.file_id()
+        assert scan(ALL)? == 0
+        assert std.sys.Fs.stat(index)?.file_id() == was
+        assert !stale(std.sys.Fs.stat(index)?.modified.ns.to_u64() / 1000000000)
+        // Files get their times from a clock that ticks slowly.
+        let start = std.perf.now_ns()
+        while std.perf.now_ns() - start < 20000000 {
+        }
+        put("$t/house/new/five.txt")?
+        std.sys.Fs.set_times("$t/house/new", .Omit, .At(std.time.Timestamp { ns: 1700000000000000000 }))?
+        std.sys.Fs.remove_tree("$t/house/gone")?
+        // Another folder in the place of one with the same name.
+        std.sys.Fs.rename("$t/house/old/in", "$t/house/in")?
+        put("$t/house/old/in/six.txt")?
+        // The home folder, `new`, `old`, and the new `old/in`. The time that was set back does not matter.
+        // The moved folder has a new time on some disks.
+        let read = scan(ALL)?
+        assert read == 4 || read == 5
+        let now = listed()?
+        now.retain { p => !p.starts_with("many/") }
+        assert now == ["in", "in/two.txt", "many", "new", "new/five.txt", "new/three.txt", "old", "old/in", "old/in/six.txt", "old/Ä1.txt"]
+        assert found("name 1499").len() == 1 && found("a1") == ["Ä1.txt"]
+        // What was read while it was new is read again.
+        let _ = scan(FRESH)?
+        assert scan(ALL)? == 6
+        std.sys.Fs.remove_tree(t)?
+    }
+}
+
+test "files that are gone do not crowd out those that are there" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let t = place(["tree later/x budget and more words.txt"])?
+        // All of these rank before the ones that stay: a whole tree, and many in a folder that stays.
+        for i in 0..900 {
+            put("$t/house/tree/${i % 7}/in/budget.a$i")?
+        }
+        for i in 0..300 {
+            put("$t/house/kept/budget.b$i")?
+        }
+        for i in 0..3 {
+            put("$t/house/kept/my budget for the year $i.txt")?
+        }
+        let _ = scan(FRESH)?
+        std.sys.Fs.remove_tree("$t/house/tree")?
+        for i in 0..300 {
+            std.sys.Fs.remove("$t/house/kept/budget.b$i")?
+        }
+        assert found("budget").len() == 4 && found("kept year").len() == 3
+        // Opened before, and so found twice.
+        opened("$t/house/kept/my budget for the year 1.txt", 5)?
+        assert found("budget").len() == 4 && found("budget")[0] == "my budget for the year 1.txt"
+        std.sys.Fs.remove_tree(t)?
+    }
+}
+
+test "a damaged index never does harm and is made anew" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let t = place(["Work/Tab Über.txt", "Work/in/memo.md", "a", "Tab/Work/B.png"])?
+        let _ = scan(ALL)?
+        let index = index_file()?
+        let good = std.sys.Fs.read(index)?
+        let all = listed()?
+        let now = std.sys.Fs.stat(index)?.modified.ns.to_u64() / 1000000000
+        assert !stale(now) && stale(now + 601)
+        // Cut short anywhere, and any bit of it turned.
+        for n in 0..good.len() {
+            harmless(index, good[0..n].to_vec())?
+            assert stale(now)
+        }
+        for bit in 0..good.len() * 8 {
+            let bad = good.clone()
+            bad[bit / 8] = bad[bit / 8] ^ (1u32 << (bit % 8).to_u32()).to_u8()
+            harmless(index, bad)?
+            // The worker sees it, and reads all folders.
+            std.sys.Fs.write(index, bad)?
+            if bit % 7 == 0 {
+                assert scan(ALL)? == 5 && listed()? == all
+            }
+        }
+        let r: u64 = 3
+        for round in 0..3000 {
+            let bad = good.clone()
+            for _ in 0..round % 60 + 1 {
+                bad[roll(mut r, good.len() - FOOT)] = roll(mut r, 256).to_u8()
+            }
+            harmless(index, bad)?
+        }
+        // The index of another home folder.
+        std.sys.Fs.write(index, good)?
+        std.sys.Env.Test.set("HOME", "$t/house/Work")
+        assert stale(now) && found("memo").is_empty()
+        std.sys.Env.Test.set("HOME", "$t/nowhere")
+        assert (try scan(ALL)) is .Err(e) && e.what == "The home folder can't be read"
+        assert std.sys.Fs.exists(index)? == false
+        std.sys.Fs.remove_tree(t)?
+    }
+}
+
+/// Every kind of search goes through this index, and says there is none if it finds it damaged.
+priv fn harmless(index: str, bad: Vec<u8>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let f = Files.new(1700000000, 0)
+    std.sys.Fs.write(index, bad)?
+    for q in ["b", "ork", "mxmo", "work a", "zzzz tab"] {
+        f.look(q)
+        if !std.sys.Fs.exists(index)? {
+            assert f.view(q).note == "Your files are still being read. Search again in a moment."
+            std.sys.Fs.write(index, bad)?
+        }
+    }
+}
+
+test "a search finds what a plain look at every name finds, and ranks it so" {
+    provide { std.sys.SystemFs, std.os.Libc, std.sys.Env.Test } {
+        let t = place([])?
+        let r: u64 = 5
+        let some = ["budget", "Report", "notes", "memory", "Tab", "über", "a", "setting", "repo", "2024"]
+        for i in 0..400 {
+            let name = ""
+            for _ in 0..i % 3 + 1 {
+                name.push("${some[roll(mut r, 10)]}${["-", " ", "", "_"][roll(mut r, 4)]}")
+            }
+            let folder = ["", "Work/", "Work/tab/", "Pictures/memory 2/"][i % 4]
+            put("$t/house/$folder$name$i${[".txt", ".png", "", ".o"][roll(mut r, 4)]}")?
+        }
+        let _ = scan(FRESH)?
+        let all = listed()?
+        for q in [
+            "b", "bu", "budgetrep", "budgte", "bdgt", "eport", "tset", "ÜBER", "mem", "24", "a", "repo rep", "memory tab", "work budget 1",
+            "tab über", "budgte work", "bidget", "settqing", "wprk budget", "a b", "zzz", "notes.", ".png", "ubdget",
+        ] {
+            let f = Finder { terms: terms(q), kind: 0, slips: true }
+            let (real, near): (Vec<i32>, Vec<i32>) = ([], [])
+            for p in all {
+                let parts = p.split("/")
+                let given: u32 = 0
+                for i in 0..parts.len() - 1 {
+                    given |= fitting(f.terms, lowered(parts[i]))
+                }
+                let name = lowered(base("/$p"))
+                if fit(f, name, 0, name.len(), std.u64.MAX, given) is .Some((fits, _, slip)) {
+                    let score = fits - (parts.len() - 1).to_i32()
+                    if slip { near.push(score) } else { real.push(score) }
+                }
+            }
+            let want = if real.is_empty() { near } else { real }
+            want.sort_by { a, b => b.cmp(a) }
+            want.truncate(KEPT)
+            let fd = std.sys.Fs.open(index_file()?, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let g = Finder { terms: terms(q), typed: q.len(), kind: 0, slips: q.len() > 3 }
+            search(mut g, fd, read_foot(fd, "$t/house")?, "$t/house")?
+            if [h.score for h in g.hits] != want {
+                std.test.fail_msg("$q: ${g.hits.len()} hits, not ${want.len()} or not in this order")
+            }
+        }
+        std.sys.Fs.remove_tree(t)?
+    }
+}
+
+test "the history keeps two hundred on the home folder's disk, and skips what it can't read" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let t = place([])?
+        let home = "$t/house"
+        for i in 0..230 {
+            put("$home/$i")?
+            opened("$home/$i", i)?
+        }
+        opened("$home/100", 300)?
+        // Another disk, as a network folder is.
+        opened("/proc/self/status", 301)?
+        let h = history()
+        assert h.len() == 200 && h[0] == "$home/100" && h[1] == "$home/229" && h[199] == "$home/30"
+        assert std.sys.Fs.stat("$t/data/caedes/files")?.mode & 0o777 == 0o600
+        std.sys.write_text("$t/data/caedes/files", "rubbish\n12\n5 relative\n6 /bad%zz\n7 /good%20one\n\n")?
+        assert history() == ["/good one"]
+        std.sys.Fs.remove_tree(t)?
+    }
+}

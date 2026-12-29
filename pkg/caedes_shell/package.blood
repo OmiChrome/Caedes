@@ -1,0 +1,14 @@
+/// The panel's window on Wayland, the wait loop, and the local control socket.
+Package {
+    name: "caedes_shell"
+    deps: [Dep { name: "caedes_core" }, Dep { name: "caedes_render", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["cae_*"]
+        linux: Link {
+            c_sources: ["wayland.c", "loop.c", "clip.c", "paste.c", "protocols/fake-input.c", "protocols/ext-data-control-v1.c", "protocols/keyboard-shortcuts-inhibit-unstable-v1.c", "protocols/cursor-shape-v1.c", "protocols/fractional-scale-v1.c", "protocols/presentation-time.c", "protocols/single-pixel-buffer-v1.c", "protocols/tablet-v2.c", "protocols/viewporter.c", "protocols/wlr-layer-shell-unstable-v1.c", "protocols/xdg-activation-v1.c", "protocols/xdg-shell.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=gnu17", "-O2", "-Wall", "-Wextra"]
+            libs: ["wayland-client", "xkbcommon"]
+        }
+    }
+}

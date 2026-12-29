@@ -1,0 +1,224 @@
+/// The settings file: reading it, and changing one setting while all else in it stays, byte for byte.
+namespace cae.config
+
+pub const MAX_FILE: u64 = 262144
+/// Most warnings kept; a file of nonsense should not fill the memory with them.
+priv const MAX_WARNINGS: u64 = 20
+/// The settings that hold text. `set` takes these without quotes.
+priv const TEXTS: [str; 4] = ["general.shortcut", "appearance.theme", "appearance.font", "appearance.icons"]
+
+pub struct Loaded {
+    pub config: cae.Config
+    pub warnings: Vec<str>
+    /// The file as a whole can't be used, so that all settings are the defaults.
+    pub broken: bool = false
+}
+
+/// Where the settings file is, whether it exists or not.
+pub fn path() -> str needs { std.sys.Env } fails { cae.Failed } {
+    "${cae.file.folder("XDG_CONFIG_HOME", ".config")?}/config.toml"
+}
+
+/// No file means the defaults, without a warning.
+pub fn load() -> Loaded needs { std.sys.Fs, std.sys.Env } {
+    try { parse(cae.file.read(path()?, "settings file", MAX_FILE)?)? } catch {
+        e => Loaded { config: cae.Config {}, warnings: ["${e.what} The default settings are used."], broken: true }
+    }
+}
+
+/// Change one setting in the file, making the file if needed. A file with a mistake is left alone.
+pub fn save(key: str, value: str) needs { std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    cae.file.change(path()?, "settings file", MAX_FILE, { text => set(text, key, value)? })?
+}
+
+/// The settings in this text. A bad value keeps its default and adds a warning.
+pub fn parse(text: str) -> Loaded fails { cae.Failed } {
+    let doc = read(text)?
+    let out = Loaded { config: cae.Config {}, warnings: [] }
+    for e in doc.entries {
+        let name = full_name(doc, e)
+        let problem = put(mut out.config, name, e.value)
+        if problem.is_empty() {
+            continue
+        }
+        if out.warnings.len() == MAX_WARNINGS {
+            out.warnings.push("There are more mistakes.")
+            break
+        }
+        let shown = if printable(name) { name[0..name.floor_char_boundary(std.num.min(name.len(), 60))].clone() } else { "This" }
+        out.warnings.push("Line ${e.line}: $shown $problem.")
+    }
+    out
+}
+
+priv fn read(text: str) -> cae.toml.Doc fails { cae.Failed } {
+    try { cae.toml.parse(text)? } catch {
+        e => fail cae.Failed { what: "The settings file has a mistake in line ${e.line}: ${e.why}." }
+    }
+}
+
+/// `general.tray`, whether it is written so or as `tray` below `[general]`.
+priv fn full_name(doc: cae.toml.Doc, e: cae.toml.Entry) -> str {
+    let group: view str = doc.headers[e.under].name
+    if group.is_empty() { e.key.clone() } else { "$group.${e.key}" }
+}
+
+/// Put a value from the file in its field. The answer says what is wrong with it, or is empty.
+priv fn put(mut c: cae.Config, name: str, v: cae.toml.Value) -> str {
+    match name {
+        "general.shortcut" => text(mut c.shortcut, v)
+        "general.start_at_login" => switch(mut c.start_at_login, v)
+        "general.tray" => switch(mut c.tray, v)
+        "general.close_on_click" => switch(mut c.close_on_click, v)
+        "general.home_after_s" => number(mut c.home_after_s, v, 0, 86400)
+        "appearance.theme" => text(mut c.theme, v)
+        "appearance.font" => text(mut c.font, v)
+        "appearance.icons" => text(mut c.icons, v)
+        "appearance.text_percent" => number(mut c.text_percent, v, 80, 150)
+        "appearance.compact" => switch(mut c.compact, v)
+        "appearance.dim" => switch(mut c.dim, v)
+        "search.favourites" => ids(mut c.favourites, v)
+        "search.aliases" => aliases(mut c.aliases, v)
+        "search.hidden" => ids(mut c.hidden, v)
+        "clipboard.keep" => switch(mut c.clip_keep, v)
+        "clipboard.pause" => switch(mut c.clip_pause, v)
+        "clipboard.days" => number(mut c.clip_days, v, 1, 365)
+        "emoji.tone" => number(mut c.emoji_tone, v, 0, 5)
+        _ => "is not a setting"
+    }
+}
+
+priv fn text(mut field: str, v: cae.toml.Value) -> str {
+    let .Text(s) = v else { return "must be text in quotes" }
+    if !printable(s) {
+        return "holds characters that can't be shown"
+    }
+    field = s.clone()
+    ""
+}
+
+priv fn switch(mut field: bool, v: cae.toml.Value) -> str {
+    let .Switch(on) = v else { return "must be true or false" }
+    field = on
+    ""
+}
+
+priv fn number(mut field: u64, v: cae.toml.Value, low: u64, high: u64) -> str {
+    let .Whole(n) = v else { return "must be a whole number" }
+    field = std.num.clamp(n, low.to_i64(), high.to_i64()).to_u64()
+    if n < low.to_i64() {
+        "is too small, so $low is used"
+    } else if n > high.to_i64() {
+        "is too large, so $high is used"
+    } else {
+        ""
+    }
+}
+
+/// In a list only the wrong entries are left out.
+priv fn ids(mut field: Vec<str>, v: cae.toml.Value) -> str {
+    let .List(items) = v else { return "must be a list of texts in quotes" }
+    field = []
+    for it in items {
+        if it is .Text(s) && usable(s) {
+            field.push(s.clone())
+        }
+    }
+    left_out(items.len() - field.len())
+}
+
+priv fn aliases(mut field: Vec<cae.Alias>, v: cae.toml.Value) -> str {
+    let .List(items) = v else { return "must be a list such as [{ name = \"k\", item = \"app:org.kde.kate\" }]" }
+    field = []
+    for it in items {
+        let a = cae.Alias { item: "", name: "" }
+        let .Table(fields) = it else { continue }
+        for (key, value) in fields {
+            match value {
+                .Text(s) if key == "name" => a.name = s.clone()
+                .Text(s) if key == "item" => a.item = s.clone()
+                _ => {}
+            }
+        }
+        if fields.len() == 2 && usable(a.name) && usable(a.item) {
+            field.push(a)
+        }
+    }
+    left_out(items.len() - field.len())
+}
+
+priv fn left_out(n: u64) -> str {
+    if n == 0 { "" } else { "has entries that can't be used, so they were left out: $n" }
+}
+
+priv fn usable(s: str) -> bool {
+    !s.is_empty() && printable(s)
+}
+
+/// Control characters would reach C code, which stops at a zero, and the screen, which can't show them.
+priv fn printable(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    true
+}
+
+/// The value of `search.favourites` and `search.hidden`.
+pub fn print_ids(ids: Vec<str>) -> str {
+    "[${std.text.join([cae.toml.quote(id) for id in ids], ", ")}]"
+}
+
+/// The value of `search.aliases`.
+pub fn print_aliases(aliases: Vec<cae.Alias>) -> str {
+    let all = ["{ name = ${cae.toml.quote(a.name)}, item = ${cae.toml.quote(a.item)} }" for a in aliases]
+    "[${std.text.join(all, ", ")}]"
+}
+
+/// The file's text with another value for one setting. `value` is plain text, or for any other setting what
+/// the file holds: `true`, `90`, or a list from `print_ids` or `print_aliases`.
+pub fn set(old: str, key: str, value: str) -> str fails { cae.Failed } {
+    let raw = value.clone()
+    for name in TEXTS {
+        if name == key {
+            raw = cae.toml.quote(value)
+        }
+    }
+    let new = try { cae.toml.parse("$key = $raw")? } catch { _ => fail cae.Failed { what: "$key can't be $value." } }
+    let problem = if new.entries.len() == 1 { put(mut cae.Config {}, key, new.entries[0].value) } else { "must be one value" }
+    if !problem.is_empty() {
+        fail cae.Failed { what: "$key $problem." }
+    }
+    let doc = read(old)?
+    let dot = key.find(".") ?? 0
+    let group = key[0..dot]
+    let field = key[std.num.min(dot + 1, key.len())..key.len()]
+    let out = ""
+    for e in doc.entries {
+        if full_name(doc, e) != key {
+            continue
+        }
+        if e.notes || e.value is .List(_) && !put(mut cae.Config {}, key, e.value).is_empty() {
+            fail cae.Failed { what: "This would lose a comment or an odd entry of $key in the settings file. Please change it there." }
+        }
+        out = doc.set(old, e.under, e.key, raw)
+    }
+    for i in 0..doc.headers.len() {
+        if out.is_empty() && doc.headers[i].name == group && !doc.headers[i].many {
+            out = doc.set(old, i, field, raw)
+        }
+    }
+    if out.is_empty() {
+        let gap = if old.is_empty() || old.ends_with("\n\n") { "" } else if old.ends_with("\n") { "\n" } else { "\n\n" }
+        out = "$old$gap[$group]\n$field = $raw\n"
+    }
+    // Nothing is written that would not be read back.
+    let there = read(out)?
+    for e in there.entries {
+        if full_name(there, e) == key && e.value != new.entries[0].value {
+            fail cae.Failed { what: "The settings file has $key more than once. Please change it there." }
+        }
+    }
+    out
+}

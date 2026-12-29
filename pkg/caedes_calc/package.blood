@@ -1,0 +1,5 @@
+/// The calculator: sums, percentages and common units.
+Package {
+    name: "caedes_calc"
+    deps: [Dep { name: "caedes_core" }]
+}

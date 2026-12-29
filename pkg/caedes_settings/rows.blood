@@ -1,0 +1,206 @@
+/// The rows of each tab, built from the settings each time.
+namespace cae.settings
+
+priv const SHORTCUT: str = "general.shortcut"
+priv const HOME_AFTER: str = "general.home_after_s"
+priv const CLIP_DAYS: str = "clipboard.days"
+priv const TEXT_SIZE: str = "appearance.text_percent"
+
+/// Row ids are the keys of `cae.config`, except those that change nothing in the settings file.
+priv fn rows(c: Settings) -> Vec<cae.Row> {
+    match c.tab {
+        0 => general(c.config)
+        1 => appearance(c.config, c.themes)
+        2 => shortcuts(c)
+        3 => advanced(c)
+        _ => []
+    }
+}
+
+priv fn general(c: cae.Config) -> Vec<cae.Row> {
+    [
+        cae.Row { id: SHORTCUT, title: "Open Caedes", hint: "Works in every app", control: .Keys(c.shortcut.clone()) }
+        cae.Row { id: "general.start_at_login", title: "Start when I log in", control: .Toggle(c.start_at_login) }
+        cae.Row { id: "general.tray", title: "Show icon in the system tray", control: .Toggle(c.tray) }
+        cae.Row { id: "general.close_on_click", title: "Close when I click elsewhere", control: .Toggle(c.close_on_click) }
+        cae.Row {
+            id: HOME_AFTER
+            title: "Return to Home after"
+            hint: "How long Caedes remembers the last screen"
+            control: choice(HOME_AFTER, c.home_after_s)
+        }
+        cae.Row {
+            id: "clipboard.keep"
+            title: "Remember what I copy"
+            hint: "For the clipboard history. Passwords from password managers are left out"
+            control: .Toggle(c.clip_keep)
+        }
+        cae.Row { id: CLIP_DAYS, title: "Forget copies after", hint: "Pinned ones stay", control: choice(CLIP_DAYS, c.clip_days) }
+    ]
+}
+
+priv fn appearance(c: cae.Config, themes: Vec<cae.Swatch>) -> Vec<cae.Row> {
+    // Past the end when the theme is gone, so that no card looks chosen.
+    let at = themes.len()
+    for i in 0..themes.len() {
+        if themes[i].id == c.theme {
+            at = i
+        }
+    }
+    let rows: Vec<cae.Row> = []
+    if themes.len() > 0 {
+        rows.push(cae.Row { id: "appearance.theme", title: "Theme", control: .Swatches { at, items: themes.clone() } })
+    }
+    rows.push(cae.Row {
+        id: "appearance.font"
+        title: "Font"
+        hint: if c.font.is_empty() { "Uses your Plasma font" } else { "Leave empty for your Plasma font" }
+        control: .Field(c.font.clone())
+    })
+    rows.push(cae.Row {
+        id: "appearance.icons"
+        title: "Icons"
+        hint: if c.icons.is_empty() { "Uses your Plasma icon theme" } else { "Leave empty for your Plasma icon theme" }
+        control: .Field(c.icons.clone())
+    })
+    rows.push(cae.Row { id: TEXT_SIZE, title: "Text size", control: choice(TEXT_SIZE, c.text_percent) })
+    rows.push(cae.Row {
+        id: "appearance.compact"
+        title: "Compact mode"
+        hint: "Show only the search bar until you type"
+        control: .Toggle(c.compact)
+    })
+    rows.push(cae.Row { id: "appearance.dim", title: "Dim the screen behind Caedes", control: .Toggle(c.dim) })
+    rows
+}
+
+priv fn shortcuts(c: Settings) -> Vec<cae.Row> {
+    let rows = [
+        cae.Row { id: SHORTCUT, title: "Open Caedes", hint: "Works in every app", control: .Keys(c.config.shortcut.clone()) }
+    ].to_vec()
+    for a in c.config.aliases {
+        let hint = "Type this to find it first; empty removes it"
+        rows.push(cae.Row { id: alias_id(a), title: title(c, a.item), hint, control: .Field(a.name.clone()) })
+    }
+    if c.config.aliases.is_empty() {
+        rows.push(cae.Row { id: "aliases", title: "No aliases yet", hint: "An alias is a short name that finds an item first" })
+    }
+    for (what, keys) in [
+        ("Open the selected item", "Enter")
+        ("Show its other actions", "Ctrl+B")
+        ("Move down", "Ctrl+J")
+        ("Move up", "Ctrl+K")
+        ("Next filter or tab", "Tab")
+        ("Clear the search", "Ctrl+U")
+        ("Go back, then close", "Esc")
+    ] {
+        rows.push(cae.Row { id: "key:$keys", title: what.clone(), control: .Keys(keys.clone()) })
+    }
+    rows
+}
+
+/// Names the alias itself, not its place, which a reload can change. No name holds a line break.
+priv fn alias_id(a: cae.Alias) -> str {
+    "alias:${a.name}\n${a.item}"
+}
+
+priv fn advanced(c: Settings) -> Vec<cae.Row> {
+    let rows: Vec<cae.Row> = []
+    if !c.file.is_empty() {
+        rows.push(cae.Row { id: "open", title: "Settings file", hint: c.file.clone(), control: .Button("Open") })
+    }
+    rows.push(cae.Row {
+        id: "reload"
+        title: "Read everything again"
+        hint: "Applications, themes and settings"
+        control: .Button("Reload")
+    })
+    for i in 0..c.warnings.len() {
+        // `Line 4: ...` reads better as a title with its text below.
+        let w: view str = c.warnings[i]
+        let cut = if w.starts_with("Line ") { w.find(": ") ?? 0 } else { 0 }
+        let (title, hint) = if cut > 0 { (w[0..cut].clone(), w[cut + 2..w.len()].clone()) } else { ("Settings file", w.to_owned()) }
+        rows.push(cae.Row { id: "warning:$i", title, hint })
+    }
+    if c.warnings.is_empty() {
+        rows.push(cae.Row { id: "fine", title: "No mistakes in the settings file" })
+    }
+    rows
+}
+
+priv fn about() -> cae.About {
+    cae.About {
+        name: "Caedes"
+        tagline: "A ruthless, native desktop launcher in Blood"
+        lines: ["KAI-days. Latin: to cut down, bloodshed.", "Version $VERSION"]
+        buttons: []
+        credit: "Inspired by and partly based on Vicinae. GPL-3.0."
+    }
+}
+
+priv fn title(c: Settings, item: str) -> str {
+    for (id, name) in c.titles {
+        if id == item {
+            return name.clone()
+        }
+    }
+    item.clone()
+}
+
+/// The values offered for a number, smallest first.
+priv fn steps(key: str) -> Vec<u64> {
+    match key {
+        x if x == HOME_AFTER => [0, 30, 90, 300, 900, 3600]
+        x if x == CLIP_DAYS => [1, 7, 30, 90, 365]
+        _ => [90, 100, 115, 130]
+    }
+}
+
+/// The offered values, with the present one among them even if it was typed into the file.
+priv fn values(key: str, now: u64) -> Vec<u64> {
+    let all = steps(key)
+    if !all.contains(now) {
+        all.push(now)
+        all.sort()
+    }
+    all
+}
+
+priv fn choice(key: str, now: u64) -> cae.Control {
+    let (at, options): (u64, Vec<str>) = (0, [])
+    for v in values(key, now) {
+        if v == now {
+            at = options.len()
+        }
+        options.push(match key {
+            x if x == HOME_AFTER => duration(v)
+            x if x == CLIP_DAYS => if v == 1 { "1 day" } else { "$v days" }
+            _ => size(v)
+        })
+    }
+    .Choice { at, options }
+}
+
+priv fn duration(s: u64) -> str {
+    if s == 0 {
+        "Closing"
+    } else if s % 3600 == 0 {
+        if s == 3600 { "1 hour" } else { "${s / 3600} hours" }
+    } else if s % 60 == 0 {
+        if s == 60 { "1 minute" } else { "${s / 60} minutes" }
+    } else if s == 1 {
+        "1 second"
+    } else {
+        "$s seconds"
+    }
+}
+
+priv fn size(percent: u64) -> str {
+    match percent {
+        90 => "Small"
+        100 => "Normal"
+        115 => "Large"
+        130 => "Larger"
+        _ => "$percent %"
+    }
+}

@@ -1,0 +1,70 @@
+namespace cae.config
+
+test "every setting comes back as it was set, and nothing else changes" {
+    let ids = print_ids(["app:org.kde.kate", "cmd:\"x\""])
+    let names = print_aliases([cae.Alias { item: "app:a", name: "k" }])
+    let text = "# mine\n[general]\ntray = true # why\n\n[other] # not ours\nx = 1\n"
+    let c = cae.Config {
+        shortcut: "Alt+\"", start_at_login: true, tray: false, close_on_click: false, home_after_s: 30, theme: "nord", font: "Noto Sans", icons: "breeze"
+        text_percent: 115, compact: true, dim: false, favourites: ["app:org.kde.kate", "cmd:\"x\""], hidden: ["app:org.kde.kate", "cmd:\"x\""]
+        aliases: [cae.Alias { item: "app:a", name: "k" }], clip_keep: false, clip_pause: true, clip_days: 7, emoji_tone: 3
+    }
+    for (key, value) in [
+        ("general.shortcut", c.shortcut.clone()), ("general.start_at_login", "true"), ("general.tray", "false"), ("general.close_on_click", "false")
+        ("general.home_after_s", "30"), ("appearance.theme", "nord"), ("appearance.font", "Noto Sans"), ("appearance.icons", "breeze")
+        ("appearance.text_percent", "115"), ("appearance.compact", "true"), ("appearance.dim", "false"), ("search.favourites", ids.clone())
+        ("search.hidden", ids), ("search.aliases", names), ("clipboard.keep", "false"), ("clipboard.pause", "true"), ("clipboard.days", "7"), ("emoji.tone", "3")
+    ] {
+        text = set(text, key, value)?
+        assert set(text, key, value)? == text
+    }
+    let got = parse(text)?
+    assert got.config == c
+    assert got.warnings.len() == 1 && got.warnings[0].ends_with("other.x is not a setting.")
+    assert text.starts_with("# mine\n[general]\ntray = false # why\n") && text.contains("[other] # not ours\nx = 1\n")
+}
+
+test "bad values keep their defaults and name their line" {
+    let got = parse("general.tray = 3\n[appearance]\ntext_percent = 900\nfont = \"a\\nb\"\nnope = 1\n[search]\nfavourites = [\"a\", 3, \"\"]\naliases = [{ name = \"k\" }]\nhidden = 1\n")?
+    assert got.config == cae.Config { text_percent: 150, favourites: ["a"] }
+    assert got.warnings == [
+        "Line 1: general.tray must be true or false.", "Line 3: appearance.text_percent is too large, so 150 is used."
+        "Line 4: appearance.font holds characters that can't be shown.", "Line 5: appearance.nope is not a setting."
+        "Line 7: search.favourites has entries that can't be used, so they were left out: 2."
+        "Line 8: search.aliases has entries that can't be used, so they were left out: 1.", "Line 9: search.hidden must be a list of texts in quotes."
+    ]
+    // A name that reads like our own message must not count as a broken file.
+    assert !parse("\"default settings are used\" = 1")?.broken
+    assert parse(std.text.repeat("[[x]]\ny = 1\n", 500))?.warnings.len() == 21
+}
+
+test "a list that holds more than we know is left to the user" {
+    for list in ["[\"a\", # why\n \"b\"]", "[\"a\", 3]"] {
+        let text = "[search]\nfavourites = $list\n"
+        assert (try set(text, "search.favourites", "[]")).is_err()
+        assert set(text, "search.hidden", "[\"c#\"]")? == "${text}hidden = [\"c#\"]\n"
+    }
+    assert (try set("[search]\naliases = [{ name = \"k\", item = \"a\", note = \"mine\" }]", "search.aliases", "[]")).is_err()
+    assert parse(set("[search]\nhidden = [\"c#\"]", "search.hidden", "[]")?)?.config.hidden.is_empty()
+}
+
+test "nonsense is refused and a broken file never changed" {
+    for (key, value) in [("general.tray", "maybe"), ("general.tray", "true\nx = 1"), ("clipboard.days", ""), ("clipboard.days", "0"), ("search.hidden", "x"), ("nope", "1"), ("general.nope", "1"), ("general.shortcut", "a\nb")] {
+        assert (try set("", key, value)).is_err()
+    }
+    for text in ["[general", "x = ", "general.tray = true\n[general]\ntray = false"] {
+        assert (try set(text, "general.tray", "true")).is_err() || text.contains("tray = false")
+    }
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "caedes-config")?
+        let root = dir.path().clone()
+        defer dir.close() ?? ()
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", root)
+        assert load().config == cae.Config {} && !load().broken
+        save("general.tray", "false")?
+        assert path()? == "$root/caedes/config.toml" && !load().config.tray
+        std.sys.write_text(path()?, "[general\ntray = false")?
+        assert load().broken && load().warnings.len() == 1 && load().config.tray
+        assert (try save("general.tray", "true")).is_err() && std.sys.Fs.read_text(path()?)? == "[general\ntray = false"
+    }
+}

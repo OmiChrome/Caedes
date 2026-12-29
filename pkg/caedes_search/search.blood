@@ -1,0 +1,286 @@
+/// Ranks what root search shows. The rules for the parts of an entry follow
+/// src/server/src/services/root-item-manager by the Vicinae contributors, GPL-3.0.
+namespace cae.search
+
+/// Entries in `Most used`.
+priv const MOST_USED: u64 = 8
+/// What a match in the title, the keywords or the subtitle counts for, in percent.
+priv const TITLE: i64 = 100
+priv const KEYWORDS: i64 = 60
+priv const SUBTITLE: i64 = 50
+/// What the most used entry gains over one never opened.
+priv const USE: f64 = 40.0
+/// Added by the kind of match, so that no weight or use lifts one kind over another: words and first
+/// letters, then typing slips, then letters from inside a word (0).
+priv const REAL: i64 = 40000
+priv const NEAR: i64 = 20000
+/// Puts an entry whose alias was typed out before everything else.
+priv const ALIAS: i64 = 1000000
+
+/// Sections for root search, best first, at most `cae.MAX_ITEMS` items.
+/// Empty query: Favourites, then Most used, then the rest by kind and title. Otherwise the matches, grouped
+/// by kind: the group with the best match comes first, and an alias that equals the query beats
+/// everything. `now` is seconds since 1970. Hidden entries never show.
+pub fn root(entries: Vec<cae.Entry>, uses: Vec<cae.Use>, config: cae.Config, query: str, now: u64) -> Vec<cae.Section> {
+    let hidden: Set<str> = Set.new()
+    for id in config.hidden {
+        hidden.insert(id.clone())
+    }
+    let words = parse(query)
+    if words.is_empty() { home(entries, uses, config, hidden, now) } else { find(entries, uses, config, hidden, words, query.trim(), now) }
+}
+
+/// An entry's alias; the first one if the file gives it several.
+priv fn alias_of(c: cae.Config, id: str) -> str {
+    for a in c.aliases {
+        if a.item == id {
+            return a.name.clone()
+        }
+    }
+    ""
+}
+
+priv fn item(e: cae.Entry, c: cae.Config, marks: u64) -> cae.Item {
+    cae.Item {
+        id: e.id.clone()
+        title: e.title.clone()
+        subtitle: e.subtitle.clone()
+        icon: e.icon.clone()
+        kind: e.kind.clone()
+        alias: alias_of(c, e.id)
+        marks
+    }
+}
+
+/// Add to the section for this item's kind, making it if it is the first.
+priv fn put(mut out: Vec<cae.Section>, move it: cae.Item) {
+    let title = match it.kind {
+        "Application" => "Applications"
+        "Command" => "Commands"
+        "Window" => "Open windows"
+        "Settings" => "System Settings"
+        _ => it.kind.clone()
+    }
+    for s in mut out {
+        if s.title == title {
+            s.items.push(move it)
+            return
+        }
+    }
+    out.push(cae.Section { title, items: [move it] })
+}
+
+@derive(Copy)
+priv struct Hit {
+    at: u64
+    score: i64
+    marks: u64
+}
+
+priv fn home(entries: Vec<cae.Entry>, uses: Vec<cae.Use>, c: cae.Config, hidden: Set<str>, now: u64) -> Vec<cae.Section> {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        if !hidden.contains(entries[i].id) {
+            places.insert(entries[i].id.clone(), i)
+        }
+    }
+    let favourites = cae.Section { title: "Favourites", items: [] }
+    for id in c.favourites {
+        if favourites.items.len() < cae.MAX_ITEMS && places.remove(id) is .Some(i) {
+            favourites.items.push(item(entries[i], c, 0))
+        }
+    }
+    let ranked: Vec<Hit> = []
+    for u in uses {
+        if places.get_cloned(u.id) is .Some(at) {
+            ranked.push(Hit { at, score: (weight(u, now) * 1000000.0).to_i64(), marks: 0 })
+        }
+    }
+    sort(mut ranked, entries)
+    ranked.truncate(std.num.min(MOST_USED, cae.MAX_ITEMS - favourites.items.len()))
+    let often = cae.Section { title: "Most used", items: [] }
+    for h in ranked {
+        let _ = places.remove(entries[h.at].id)
+        often.items.push(item(entries[h.at], c, 0))
+    }
+    let apps: Vec<u64> = []
+    let others: Vec<u64> = []
+    for i in 0..entries.len() {
+        let e: view cae.Entry = entries[i]
+        // Windows and settings pages would bury the rest: typing finds them.
+        if places.get_cloned(e.id) != .Some(i) || e.kind == "Window" || e.kind == "Settings" {
+            continue
+        }
+        if e.kind == "Application" { apps.push(i) } else { others.push(i) }
+    }
+    apps.sort_by { (a: u64, b: u64) -> Ordering => by_name(entries[a].title, entries[b].title) }
+    others.sort_by { (a: u64, b: u64) -> Ordering =>
+        let kinds = entries[a].kind.cmp(entries[b].kind)
+        if kinds != .Equal { kinds } else { by_name(entries[a].title, entries[b].title) }
+    }
+    // Our own few commands must stay in reach when there are more applications than fit.
+    let room = cae.MAX_ITEMS - favourites.items.len() - often.items.len()
+    others.truncate(room)
+    apps.truncate(room - others.len())
+    let out: Vec<cae.Section> = []
+    for s in [favourites, often] {
+        if !s.items.is_empty() {
+            out.push(s.clone())
+        }
+    }
+    let rest: Vec<cae.Section> = []
+    for list in [apps, others] {
+        for i in list {
+            put(mut rest, item(entries[i], c, 0))
+        }
+    }
+    for s in move rest {
+        out.push(move s)
+    }
+    out
+}
+
+/// Best first; of equals the one with the shorter title, which the query covers more of.
+priv fn sort(mut hits: Vec<Hit>, entries: Vec<cae.Entry>) {
+    hits.sort_by { (a: Hit, b: Hit) -> Ordering =>
+        let x: view str = entries[a.at].title
+        let y: view str = entries[b.at].title
+        if a.score != b.score {
+            b.score.cmp(a.score)
+        } else if x.len() != y.len() {
+            x.len().cmp(y.len())
+        } else {
+            by_name(x, y)
+        }
+    }
+}
+
+/// Each word of the query as typed, then in Latin letters if it is Cyrillic or Greek.
+priv fn parse(query: str) -> Vec<Vec<Word>> {
+    let out: Vec<Vec<Word>> = []
+    for word in query.split_whitespace() {
+        let ways: Vec<Word> = []
+        for text in [word.clone(), spell(word, false), spell(word, true)] {
+            if Word.new(text) is .Some(w) {
+                ways.push(w.clone())
+            }
+        }
+        if !ways.is_empty() {
+            out.push(ways)
+        }
+    }
+    out
+}
+
+/// A text of an entry, ready to be searched.
+priv struct Part {
+    folded: Folded
+    weight: i64
+    /// Only whole words and their starts count, since keywords do not belong together.
+    strict: bool
+}
+
+/// The score of one part for a word: the kind of match, plus its worth and weight.
+priv fn Part.score(p: Part, w: Word) -> (i64, i32) {
+    let g = grade(w, p.folded.text, 0, p.folded.text.len())
+    if g == 0 || p.strict && g < SLIP {
+        return (0, 0)
+    }
+    let kind = if g == SLIP { NEAR } else if g > SLIP || !guessed(w, p.folded.text, g) { REAL } else { 0 }
+    (kind + g.to_i64() * p.weight / 100, g)
+}
+
+/// Whether letters from inside a word made this match, and not only first ones.
+priv fn guessed(w: Word, text: [u8], g: i32) -> bool {
+    let at = marks(w, text, g)
+    for i in 1..at.len() {
+        if at[i - 1] + 1 != at[i] && !starts(text, 0, at[i]) {
+            return true
+        }
+    }
+    false
+}
+
+/// The score of an entry, or 0 if some word is not in it. A longer word counts for more. The kind of the
+/// worst matching word is the kind of the whole.
+priv fn score(words: Vec<Vec<Word>>, title: str, parts: Vec<Part>, mut marked: u64) -> i64 {
+    let sum: i64 = 0
+    let most: i64 = 0
+    let kind = REAL
+    for ways in words {
+        let best: i64 = 0
+        for w in ways {
+            for i in 0..parts.len() {
+                let (s, g) = parts[i].score(w)
+                best = std.num.max(best, s)
+                // Only the title is on the screen with its letters.
+                if i == 0 && g > 0 {
+                    for b in marks(w, parts[0].folded.text, g) {
+                        marked |= parts[0].folded.mark(b, title)
+                    }
+                }
+            }
+        }
+        if best == 0 {
+            return 0
+        }
+        let k = if best >= REAL { REAL } else if best >= NEAR { NEAR } else { 0 }
+        let letters = ways[0].text.len().to_i64()
+        kind = std.num.min(kind, k)
+        sum += (best - k) * letters
+        most += letters
+    }
+    kind + sum / most
+}
+
+priv fn find(entries: Vec<cae.Entry>, uses: Vec<cae.Use>, c: cae.Config, hidden: Set<str>, words: Vec<Vec<Word>>, typed: str, now: u64) -> Vec<cae.Section> {
+    let want = needle(typed)
+    // Any alias counts here, so that one an entry was given besides its first still works.
+    let exact: Vec<str> = []
+    for a in c.aliases {
+        if !a.name.is_empty() && needle(a.name.trim()) == want {
+            exact.push(a.item.clone())
+        }
+    }
+    let used: Map<str, f64> = Map.new()
+    for u in uses {
+        used.insert(u.id.clone(), weight(u, now) * USE)
+    }
+    let hits: Vec<Hit> = []
+    let better = false
+    for i in 0..entries.len() {
+        let e: view cae.Entry = entries[i]
+        if hidden.contains(e.id) {
+            continue
+        }
+        let marks: u64 = 0
+        let parts: Vec<Part> = [
+            Part { folded: Folded.of(e.title), weight: TITLE, strict: false }
+            Part { folded: Folded.of(alias_of(c, e.id)), weight: TITLE, strict: false }
+            Part { folded: Folded.of(e.keywords), weight: KEYWORDS, strict: true }
+            Part { folded: Folded.of(e.subtitle), weight: SUBTITLE, strict: true }
+        ]
+        let score = score(words, e.title, parts, mut marks)
+        let named = exact.contains(e.id)
+        if score == 0 && !named {
+            continue
+        }
+        better = better || named || score >= NEAR
+        score += (used.get_cloned(e.id) ?? 0.0).to_i64()
+        if named {
+            score += ALIAS
+        }
+        hits.push(Hit { at: i, score, marks })
+    }
+    if better {
+        // Letters from inside words are only a guess, for when there is nothing else.
+        hits.retain { h => h.score >= NEAR }
+    }
+    sort(mut hits, entries)
+    hits.truncate(cae.MAX_ITEMS)
+    let out: Vec<cae.Section> = []
+    for h in hits {
+        put(mut out, item(entries[h.at], c, h.marks))
+    }
+    out
+}

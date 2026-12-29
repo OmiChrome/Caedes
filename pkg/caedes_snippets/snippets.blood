@@ -1,0 +1,334 @@
+/// The snippets screen: a list with a preview, and a form for a new or changed snippet.
+/// Behaviour from src/server/src/builtins/snippet by the Vicinae contributors, GPL-3.0.
+namespace cae.snippets
+
+const PREFIX: str = "snip:"
+/// Bytes of a preview: more than its 14 lines can show.
+const PREVIEW: u64 = 2048
+const MAX_KEYWORD: u64 = 32
+
+pub struct Snippets {
+    priv all: Vec<Snippet>
+    priv warnings: Vec<str>
+    priv now: u64
+    priv offset: i32
+    priv clipboard: str
+    /// The form, while it is open.
+    priv draft: Option<Draft> = .None
+}
+
+struct Draft {
+    /// Whether it changes a snippet that is there: `start`.
+    old: bool = false
+    /// What the form held when it opened.
+    start: Snippet
+    now: Snippet
+    /// The row that receives typing, or empty.
+    editing: str = ""
+    /// The user was told that leaving loses the changes.
+    warned: bool = false
+}
+
+/// `all` and `warnings` as `load` gives them, the rest as for `expand`.
+pub fn Snippets.new(all: Vec<Snippet>, warnings: Vec<str>, now: u64, offset: i32, clipboard: str) -> Snippets {
+    Snippets { all: all.clone(), warnings: warnings.clone(), now, offset, clipboard: clipboard.clone() }
+}
+
+/// The panel hides while the form is open: keep only what is being written, until `wake`.
+pub fn Snippets.rest(mut c: Snippets) {
+    c.all = []
+    c.warnings = []
+    c.clipboard = ""
+}
+
+pub fn Snippets.wake(mut c: Snippets, all: Vec<Snippet>, warnings: Vec<str>, clipboard: str) {
+    c.all = all.clone()
+    c.warnings = warnings.clone()
+    c.clipboard = clipboard.clone()
+}
+
+/// `snip:NAME`, kind `Snippet`, for root search, best first: at most `max`.
+pub fn quick(query: str, max: u64) -> Vec<cae.Item> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<cae.Item> = []
+    if query.trim().is_empty() {
+        return out
+    }
+    let (all, _) = load()
+    for it in move found(all, query) {
+        if out.len() < max {
+            out.push(move it)
+        }
+    }
+    out
+}
+
+/// Best first, at most `cae.MAX_ITEMS`. The keyword works like an alias: typed out, it comes first.
+priv fn found(all: Vec<Snippet>, query: str) -> Vec<cae.Item> {
+    let entries: Vec<cae.Entry> = Vec.with_capacity(all.len())
+    let keywords = cae.Config {}
+    for s in all {
+        let id = "$PREFIX${s.name}"
+        if !s.keyword.is_empty() {
+            keywords.aliases.push(cae.Alias { item: id.clone(), name: s.keyword.clone() })
+        }
+        entries.push(cae.Entry { id, title: s.name.clone(), icon: .Line("text"), kind: "Snippet" })
+    }
+    let out: Vec<cae.Item> = []
+    for section in move cae.search.root(entries, [], keywords, query, 0) {
+        for it in move section.items {
+            out.push(move it)
+        }
+    }
+    out
+}
+
+priv fn Snippets.get(c: Snippets, item: str) -> Option<view Snippet> {
+    for i in 0..c.all.len() {
+        if item.starts_with(PREFIX) && c.all[i].name == item[PREFIX.len()..item.len()] {
+            return c.all.get_view(i)
+        }
+    }
+    .None
+}
+
+pub impl cae.Command for Snippets {
+    fn view(c: Snippets, query: str) -> cae.View {
+        if c.draft is .Some(d) {
+            return cae.View { status: "Snippets", form: .Some(d.form(query)) }
+        }
+        let items = if query.trim().is_empty() { c.by_name() } else { found(c.all, query) }
+        for it in mut items {
+            it.kind = ""
+        }
+        let detail: Option<cae.Detail> = .None
+        let note = if c.all.len() > items.len() && query.trim().is_empty() { "${items.len()} of ${c.all.len()}" } else { "${items.len()}" }
+        let title = "Snippets"
+        if items.is_empty() {
+            title = if c.all.is_empty() { "No snippets yet" } else { "Nothing found" }
+            note = ""
+            items.push(cae.Item { id: "new", title: "New snippet", icon: .Line("text") })
+        } else {
+            // The panel asks `detail` for the selected one; this makes room for it.
+            detail = .Some(cae.Detail {})
+        }
+        cae.View {
+            status: "Snippets"
+            placeholder: "Search snippets..."
+            sections: [cae.Section { title, note, items }]
+            detail
+            note: if c.warnings.is_empty() { "" } else { c.warnings[0].clone() }
+        }
+    }
+
+    /// The text filled in, and quiet facts.
+    fn detail(c: Snippets, item: str) -> Option<cae.Detail> {
+        let .Some(s) = c.get(item) else { return .None }
+        let start = s.text[0..s.text.floor_char_boundary(std.num.min(s.text.len(), PREVIEW))]
+        let clip = c.clipboard[0..c.clipboard.floor_char_boundary(std.num.min(c.clipboard.len(), PREVIEW))]
+        // A new UUID comes with each use, so none is shown.
+        let text = expand(start, c.now, c.offset, clip, "{uuid}")
+        text = text[0..text.floor_char_boundary(std.num.min(text.len(), PREVIEW))].clone()
+        let count: u64 = 0
+        for b in std.bytes.of_str(s.text) {
+            if b & 0xc0 != 0x80 {
+                count += 1
+            }
+        }
+        let facts = ["Text", if count == 1 { "1 character" } else { "$count characters" }].to_vec()
+        if !s.keyword.is_empty() {
+            facts.push("Keyword ${s.keyword}")
+        }
+        .Some(cae.Detail { text, facts })
+    }
+
+    fn actions(c: Snippets, item: str) -> Vec<cae.Action> {
+        let new = cae.Action { id: "new", title: "New snippet", icon: .Line("text"), keys: "Ctrl+N" }
+        if item == "new" {
+            return [new]
+        }
+        let .Some(s) = c.get(item) else { return [] }
+        [
+            cae.Action { id: "use", title: cae.USE, icon: .Line("text") }
+            cae.Action { id: "copy", title: "Copy", icon: .Line("copy"), keys: "Ctrl+Enter" }
+            cae.Action { id: "edit", title: "Edit", icon: .Line("brush"), keys: "Ctrl+E" }
+            new
+            cae.Action { id: "duplicate", title: "Duplicate", icon: .Line("copy"), keys: "Ctrl+Shift+D" }
+            cae.Action {
+                id: "delete"
+                title: "Delete"
+                icon: .Line("cross")
+                keys: "Ctrl+D"
+                danger: true
+                confirm: .Some(cae.Confirm { title: "Delete ${s.name}?", body: "This snippet will be gone for good.", ok: "Delete" })
+            }
+        ]
+    }
+
+    fn run(mut c: Snippets, action: str, item: str, query: str) -> cae.Effect {
+        if c.draft is .Some(_) {
+            return c.in_form(action, item, query)
+        }
+        if action == "back" {
+            return .Back
+        }
+        if action == "new" {
+            // What was looked for and not found is likely the name wanted.
+            return c.open(false, Snippet { name: if item == "new" { one_line(query) } else { "" }, text: "" })
+        }
+        let .Some(s) = c.get(item) else { return .None }
+        match action {
+            "use" | "copy" if s.text.contains("{uuid}") => perform(action, item)
+            "use" => .Paste(expand(s.text, c.now, c.offset, c.clipboard, ""))
+            "copy" => .Copy(expand(s.text, c.now, c.offset, c.clipboard, ""))
+            "edit" => {
+                let old = s.to_owned()
+                c.open(true, old)
+            }
+            "duplicate" => {
+                // The keyword stays with the first: it can only find one.
+                let copy = Snippet { name: c.copy_name(s.name), text: s.text.clone() }
+                c.open(false, copy)
+            }
+            "delete" => perform("delete", item)
+            _ => .None
+        }
+    }
+}
+
+priv fn perform(action: str, item: str) -> cae.Effect {
+    .Perform { action: action.clone(), item: item.clone(), value: "" }
+}
+
+/// The part of `run` that needs the disk or random numbers. A failure leaves the form open, with what was
+/// typed. The file is read again first, so that nothing another program put there is lost.
+pub fn Snippets.perform(
+    mut c: Snippets, action: str, item: str, value: str,
+) -> cae.Effect needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { cae.Failed } {
+    let _ = value.len()
+    if action == "use" || action == "copy" {
+        let .Some(s) = c.get(item) else { return .None }
+        let id = try { std.Uuid.v4()? } catch {
+            std.os.Errno { .. } => fail cae.Failed { what: "The system gave no random numbers for the UUID. Please try again." }
+        }
+        let text = expand(s.text, c.now, c.offset, c.clipboard, id.text())
+        return if action == "use" { .Paste(text) } else { .Copy(text) }
+    }
+    let done: std.Result<(), cae.Failed> = .Ok(())
+    if action == "delete" && c.get(item) is .Some(s) {
+        done = try change({ text => drop(text, s)? })
+    } else if action == "save" && c.draft is .Some(d) {
+        done = try save(d)
+    } else {
+        return .None
+    }
+    // Also after a refusal, so that the list shows what the file holds now.
+    let (all, warnings) = load()
+    c.all = all
+    c.warnings = warnings
+    done?
+    c.draft = .None
+    // Also shows the list from its top.
+    .Query("")
+}
+
+priv fn save(d: Draft) needs { std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    let problem = fault(d.now)
+    if !problem.is_empty() {
+        fail cae.Failed { what: "The snippet $problem." }
+    }
+    // One written by hand may be anything; it must not stand in the way of other changes.
+    if !d.old || d.now.keyword != d.start.keyword {
+        check_keyword(d.now.keyword)?
+    }
+    let old: Option<Snippet> = if d.old { .Some(d.start.clone()) } else { .None }
+    change({ text => put(text, old, d.now)? })?
+}
+
+priv fn check_keyword(s: str) fails { cae.Failed } {
+    if s.len() > MAX_KEYWORD {
+        fail cae.Failed { what: "The keyword is longer than $MAX_KEYWORD letters." }
+    }
+    for b in std.bytes.of_str(s) {
+        if b <= ' ' || b >= 127 {
+            fail cae.Failed { what: "The keyword can only have plain letters, digits and signs, without spaces." }
+        }
+    }
+}
+
+/// Show the form from its first row: only `.Query` moves the selection there.
+priv fn Snippets.open(mut c: Snippets, old: bool, move s: Snippet) -> cae.Effect {
+    c.draft = .Some(Draft { old, start: s.clone(), now: s })
+    .Query("")
+}
+
+/// `Copy of NAME`, with a number if there is one already.
+priv fn Snippets.copy_name(c: Snippets, name: str) -> str {
+    let first = "Copy of ${name[0..name.floor_char_boundary(std.num.min(name.len(), MAX_NAME - 16))]}"
+    let out = first.clone()
+    let n: u64 = 2
+    while c.get("$PREFIX$out") is .Some(_) {
+        out = "$first $n"
+        n += 1
+    }
+    out
+}
+
+priv fn Snippets.by_name(c: Snippets) -> Vec<cae.Item> {
+    let order: Vec<u64> = [i for i in 0..c.all.len()]
+    order.sort_by { (a: u64, b: u64) -> Ordering => cae.search.by_name(c.all[a].name, c.all[b].name) }
+    order.truncate(cae.MAX_ITEMS)
+    let out: Vec<cae.Item> = Vec.with_capacity(order.len())
+    for i in order {
+        let s: view Snippet = c.all[i]
+        out.push(cae.Item { id: "$PREFIX${s.name}", title: s.name.clone(), icon: .Line("text"), alias: s.keyword.clone() })
+    }
+    out
+}
+
+/// A name or keyword as typed, where Shift+Enter gives a new line.
+priv fn one_line(s: str) -> str { s.replace("\n", " ").trim() }
+
+priv fn Snippets.in_form(mut c: Snippets, action: str, item: str, query: str) -> cae.Effect {
+    let was = std.mem.replace(mut c.draft, .None)
+    let .Some(d) = move was else { return .None }
+    let editing = std.mem.replace(mut d.editing, "")
+    let warned = std.mem.replace(mut d.warned, false)
+    let out: cae.Effect = .Refresh
+    match action {
+        "back" => {
+            if warned || d.now == d.start {
+                return .Query("")
+            }
+            d.warned = true
+            out = .Say("Not saved yet. Go back once more to lose the changes, or choose Save.")
+        }
+        "use" if item == "cancel" => return .Query("")
+        "use" if item == "save" => out = perform("save", if d.old { "$PREFIX${d.start.name}" } else { "" })
+        "use" => d.editing = item.clone()
+        "save" => match editing {
+            "name" => d.now.name = one_line(query)
+            "keyword" => d.now.keyword = one_line(query)
+            "text" => d.now.text = query.clone()
+            _ => {}
+        }
+        _ => {}
+    }
+    c.draft = .Some(d)
+    out
+}
+
+priv fn Draft.form(d: Draft, query: str) -> cae.Form {
+    let rows = [
+        cae.Row { id: "name", title: "Name", control: .Field(d.now.name.clone()) }
+        cae.Row { id: "text", title: "Text", hint: "Shift+Enter: new line. Filled in: {date} {time} {clipboard} {uuid}", control: .Field(d.now.text.clone()) }
+        cae.Row { id: "keyword", title: "Keyword", hint: "Type it in the search to find this at once", control: .Field(d.now.keyword.clone()) }
+        cae.Row { id: "save", title: "Keep these changes", control: .Button("Save") }
+        cae.Row { id: "cancel", title: "Leave everything as it was", control: .Button("Cancel") }
+    ].to_vec()
+    for r in mut rows {
+        if r.id == d.editing {
+            r.control = .Field(query.clone())
+        }
+    }
+    cae.Form { heading: if d.old { "Edit snippet" } else { "New snippet" }, tabs: [], rows, editing: d.editing.clone() }
+}

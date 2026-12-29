@@ -1,0 +1,149 @@
+/// The clipboard history's part in the loop: hearing of copies, reading them into files, and preparing
+/// preview pictures. What was copied is never logged or told.
+namespace cae.app
+
+/// A day, in seconds.
+priv const DAY: u64 = 86400
+
+pub struct Ear {
+    priv on: bool = false
+    /// The compositor went away, and nobody has listened since.
+    pub deaf: bool = false
+    /// The copy being read.
+    priv formats: Vec<str> = []
+    priv kind: cae.clip.Kind = .Text
+    priv path: str = ""
+    priv app: str = ""
+    /// When old copies were last cleared out.
+    priv tidied: u64 = 0
+    /// A long copy was read since memory was last given back.
+    pub large: bool = false
+}
+
+/// Listen, or stop, as the settings say. Also after the compositor came back.
+pub fn App.listen(mut a: App) needs { World } {
+    let on = a.config.clip_keep && !a.config.clip_pause
+    if !on && !a.ear.on { return }
+    a.ear.on = on
+    let done = try cae.shell.Watch.watch(on)
+    a.ear.deaf = on && done is .Err(_)
+    a.hope(done)
+}
+
+/// Milliseconds until a running read must be looked at, or -1.
+pub fn App.clip_due(a: App) -> i32 needs { World } {
+    let due = cae.shell.Watch.due()
+    if due < 0 { 0 - 1 } else { (due / 1000000 + 1).to_i32() }
+}
+
+/// Once in each turn of the loop: move on with a read, and begin the next.
+pub fn App.hear_clip(mut a: App) needs { World } {
+    if cae.shell.Watch.taken() is .Some(.Done { bytes }) {
+        a.take_in(bytes)
+    }
+    // A copy that could not be read is no reason to bother the user: they still have it.
+    if cae.shell.Watch.offered() is .Some(formats) {
+        if cae.clip.choose(formats) is .Some((kind, format)) {
+            a.ear.formats = formats.clone()
+            a.ear.app = a.front()
+            a.read(kind, format)
+        }
+    }
+}
+
+priv fn App.read(mut a: App, kind: cae.clip.Kind, format: str) needs { World } {
+    let begun = try {
+        a.ear.path = cae.clip.incoming(format)?
+        cae.shell.Watch.take(format, a.ear.path, kind.limit())?
+    }
+    a.ear.kind = kind
+    if begun is .Err(f) {
+        a.tell(f.what)
+    }
+}
+
+priv fn App.take_in(mut a: App, bytes: u64) needs { World } {
+    a.ear.large = a.ear.large || bytes > 65536
+    let start = std.bytes.Bytes.new()
+    if a.ear.kind == .Text && bytes < 8192 {
+        start = std.sys.Fs.read_regular_bounded_nofollow(a.ear.path, 8192) ?? std.bytes.Bytes.new()
+    }
+    if cae.clip.better(a.ear.formats, start) is .Some((kind, format)) {
+        a.read(kind, format)
+        return
+    }
+    let now = a.deck.home.now
+    a.hope(try cae.clip.keep(a.ear.kind, a.ear.path, a.ear.app, now))
+    a.tidy_clip()
+    if a.deck.shows(.Clipboard) {
+        a.refresh()
+    }
+}
+
+/// Clear out what is too old or too much: at start, then at most once a day, after a copy or when the panel opens.
+pub fn App.tidy_clip(mut a: App) needs { World } {
+    let now = a.deck.home.now
+    if now >= a.ear.tidied && now - a.ear.tidied < DAY { return }
+    a.ear.tidied = now
+    a.hope(try cae.clip.tidy(now, a.config.clip_days))
+}
+
+/// The program whose window is in front, which is most likely the one that was copied from. Asked for at
+/// each copy, so that nothing has to follow the windows all day.
+priv fn App.front(a: App) -> str needs { World } {
+    let w = in_front(open_windows()) ?? return ""
+    let (name, _) = a.deck.home.program(w.app)
+    if name.is_empty() { w.app } else { name }
+}
+
+/// Whether a preview picture should be prepared: the words for `caedes worker`. Shows the one that is
+/// ready. The prepared previews are for the open screen only.
+pub fn App.want_picture(mut a: App) -> Vec<str> needs { World } {
+    if !cae.Shell.shown() || !a.deck.shows(.Clipboard) {
+        a.drop_pictures()
+        return []
+    }
+    let r = cae.render.pane(a.theme.metrics, cae.Shell.scale())
+    let words = a.deck.clipboard.wanted(r.w, r.h)
+    a.previews = true
+    let now = a.deck.clipboard.detail(a.panel.selected()) ?? return words
+    if now.image != a.picture {
+        a.picture = now.image.clone()
+        let _ = cae.Shell.picture(1, a.picture)
+        a.dirty = true
+    }
+    // Each refresh of the panel begins without the picture.
+    let detail: Option<cae.Detail> = .Some(now)
+    if a.panel.view.detail != detail {
+        a.panel.view.detail = detail
+        a.dirty = true
+    }
+    words
+}
+
+pub fn App.drop_pictures(mut a: App) needs { cae.Disk, cae.Shell } {
+    if !a.picture.is_empty() {
+        let _ = cae.Shell.picture(1, "")
+        a.picture = ""
+    }
+    if a.previews {
+        a.previews = false
+        cae.clip.close()
+    }
+}
+
+/// The text on the clipboard, as far as we know it without reading it: our own, or the newest in the history.
+pub fn App.clip_text(a: App) -> str needs { World } {
+    let own = cae.Clip.own(MAX_FIELD)
+    if own.is_empty() && a.ear.on { cae.clip.newest_text(MAX_FIELD) } else { own }
+}
+
+/// Ctrl+V in a line of text.
+pub fn App.paste_here(mut a: App) needs { World } {
+    let text = a.clip_text()
+    if text.is_empty() && !a.ear.on {
+        a.say("Pasting here needs the clipboard history, which is ${if a.config.clip_keep { "paused" } else { "off" }}")
+        return
+    }
+    a.panel.type_in(mut a.deck, text)
+}

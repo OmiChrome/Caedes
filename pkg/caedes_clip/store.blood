@@ -1,0 +1,650 @@
+/// The history on disk. Nothing of it stays in memory.
+///
+/// In `~/.local/share/caedes/clipboard` (0700, files 0600):
+/// - `log`: one record for each copy, the newest last
+/// - `item-ID`: the content of a picture, of a list of files, and of a text above `LINE`
+/// - `picture-ID-WxH`: a preview made by `picture`; `incoming-PID`: a copy being read
+/// Any other file there is wiped and removed.
+///
+/// A record is the text, filled up with zeros to a multiple of 64 bytes, and a foot of 64 bytes:
+/// id u32, length of the content u32, seconds since 1970 u32, kind u8, flags u8, picture format u8,
+/// length of the program's name u8, width u16, height u16, name 36 bytes, check u64. Little-endian.
+/// The check covers all of the record and its place, so nothing else is taken for one. Reading goes from
+/// the end to the start, and behind anything that is no record it goes on 64 bytes before.
+///
+/// A record is deleted by one write of zeros over text and foot, which needs no free space and is not cut
+/// in two when the program is killed. The gaps are closed by the next `tidy`. A picture's file is only
+/// removed. Neither can reach what a file system or an SSD keeps of older versions by itself.
+namespace cae.clip
+
+/// How much is kept. Pinned items do not count and stay.
+pub const KEPT_ITEMS: u64 = 5000
+pub const KEPT_BYTES: u64 = 500 * 1000 * 1000
+
+/// Longer texts get a file of their own.
+priv const LINE: u64 = 4096
+priv const FOOT: u64 = 64
+priv const NAME: u64 = 36
+/// How far a search looks into one item, and how much of one is read to see what it is.
+priv const SMALL: u64 = 65536
+/// Bytes of the log in memory at a time.
+priv const WINDOW: u64 = 131072
+/// Items above the limit, and bytes of gaps, that may gather between two clean-ups.
+priv const SLACK: u64 = 1000
+priv const GAPS: u64 = 4 * 1024 * 1024
+
+pub bundle Disk = { std.sys.Fs, std.sys.Env }
+
+pub struct Rec {
+    id: u32
+    kind: Kind
+    /// Bytes of the content.
+    len: u32
+    time: u32
+    pinned: bool = false
+    /// The content is in `item-ID`.
+    apart: bool = false
+    format: u8 = 0
+    wide: u16 = 0
+    high: u16 = 0
+    app: str = ""
+    /// Where its text starts in the log.
+    at: u64 = 0
+}
+
+/// Bytes its text takes in the log.
+pub fn Rec.room(r: Rec) -> u64 {
+    if r.apart { 0 } else { (r.len.to_u64() + FOOT - 1) / FOOT * FOOT }
+}
+
+/// The whole record, for the place `r.at`.
+priv fn Rec.encode(r: Rec, text: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(r.room() + FOOT)
+    b.push_bytes(text)
+    b.resize(r.room(), 0)
+    b.push_u32_le(r.id)
+    b.push_u32_le(r.len)
+    b.push_u32_le(r.time)
+    b.push_byte((KINDS.find_index({ k => k == r.kind }) ?? 0).to_u8() + 1)
+    b.push_byte((if r.pinned { 1 } else { 0 }) + (if r.apart { 2 } else { 0 }))
+    b.push_byte(r.format)
+    let name: view str = r.app[0..r.app.floor_char_boundary(std.num.min(r.app.len(), NAME))]
+    b.push_byte(name.len().to_u8())
+    b.push_u16_le(r.wide)
+    b.push_u16_le(r.high)
+    b.push_str(name)
+    b.resize(r.room() + FOOT - 8, 0)
+    b.push_u64_le(std.hash.xxh64(b, r.at))
+    b
+}
+
+/// The record that ends where `raw` ends, if there is one. `raw` starts at `from` in the log.
+priv fn decode(raw: [u8], from: u64) -> Option<Rec> {
+    let foot = raw.len() - FOOT
+    let id = std.bytes.load_u32_le(raw, foot)
+    let kind = raw[foot + 12].to_u64()
+    if id == 0 || kind == 0 || kind > KINDS.len() {
+        return .None
+    }
+    let r = Rec {
+        id
+        kind: KINDS[kind - 1]
+        len: std.bytes.load_u32_le(raw, foot + 4)
+        time: std.bytes.load_u32_le(raw, foot + 8)
+        pinned: raw[foot + 13] & 1 != 0
+        apart: raw[foot + 13] & 2 != 0
+        format: raw[foot + 14]
+        wide: std.bytes.load_u16_le(raw, foot + 16)
+        high: std.bytes.load_u16_le(raw, foot + 18)
+    }
+    if r.len == 0 || r.room() > std.num.min(foot, LINE) {
+        return .None
+    }
+    let start = foot - r.room()
+    r.at = from + start
+    if std.bytes.load_u64_le(raw, raw.len() - 8) != std.hash.xxh64(raw[start..raw.len() - 8], r.at) {
+        return .None
+    }
+    r.app = std.text.from_utf8_lossy(raw[foot + 20..foot + 20 + std.num.min(raw[foot + 15].to_u64(), NAME)])
+    .Some(r)
+}
+
+// ---- the folder, and files in it
+
+/// The clipboard folder, by the XDG rules, whether it exists or not.
+pub fn folder() -> str needs { std.sys.Env } fails { cae.Failed } {
+    "${cae.file.folder("XDG_DATA_HOME", ".local/share")?}/clipboard"
+}
+
+priv fn made_folder() -> str needs { Disk } fails { std.sys.IoError, cae.Failed } {
+    let dir = folder()?
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    }
+    dir
+}
+
+/// Where `cae.shell.Watch.take` should put a copy in this format. Makes the folder. `keep` takes the
+/// file away again, whatever comes of it.
+pub fn incoming(format: str) -> str needs { Disk } fails { cae.Failed } {
+    let dir = try { made_folder()? } catch {
+        std.sys.IoError { kind, .. } => fail failed(kind)
+        cae.Failed { what } => fail cae.Failed { what }
+    }
+    // The ending tells `keep` how to read it.
+    let end = match format {
+        "text/html" => ".html"
+        "STRING" => ".latin1"
+        _ => ""
+    }
+    "$dir/${arriving()}$end"
+}
+
+/// With the number of this process, so that a clean-up knows a copy that is still being read.
+priv fn arriving() -> str needs { std.sys.Fs } {
+    let (pid, _) = std.sys.Fs.temp_seed("")
+    "incoming-$pid"
+}
+
+priv fn failed(kind: std.sys.IoKind) -> cae.Failed {
+    cae.Failed { what: "The clipboard history can't be used: ${cae.file.reason(kind)}" }
+}
+
+/// Up to `len` bytes of a file from `at` on, after what `into` holds. Fewer at its end.
+priv fn read_range(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_at(fd, at, len, mut into)?
+}
+
+/// Overwrite this part of an open file with zeros.
+priv fn blank(fd: std.os.Fd, at: u64, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let zeros: Vec<u8> = std.Vec.filled(std.num.min(WINDOW, len), 0u8)
+    let done: u64 = 0
+    while done < len {
+        let n = std.num.min(len - done, zeros.len())
+        let _ = std.sys.Fs.write_at(fd, at + done, zeros[0..n])?
+        done += n
+    }
+}
+
+/// Wipe a file, make it empty and remove it. It is removed even if it can't be wiped, and that is still
+/// a failure. `clip.c` takes a file that became shorter off the clipboard: it must hand out no zeros.
+priv fn remove_wiped(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return
+    }
+    let wiped = try {
+        let s = std.sys.Fs.stat(path)?
+        if s.kind == .File && s.len > 0 {
+            let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            blank(fd, 0, s.len)?
+            std.sys.Fs.sync(fd, .Ordered)?
+            std.sys.Fs.truncate(fd, 0)?
+        }
+    }
+    std.sys.Fs.remove(path)?
+    wiped?
+}
+
+/// Remove the previews. To be called when the screen is left and when the panel hides, and once more
+/// when a worker ends after that. What can't be removed now goes with the next `tidy`.
+pub fn close() needs { Disk } {
+    let dir = folder() ?? ""
+    for name in previews(dir) ?? [] {
+        std.sys.Fs.remove(name) ?? ()
+    }
+}
+
+priv fn previews(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = std.sys.Fs.list(dir)?
+    [ "$dir/${e.name}" for e in all if e.name.starts_with("picture-") ]
+}
+
+// ---- the log
+
+/// The history, for this process alone until it is closed.
+pub linear struct Log {
+    dir: str
+    lock: std.os.Fd
+    fd: std.os.Fd
+}
+
+pub fn Log.open() -> Log needs { Disk } fails { std.sys.IoError, cae.Failed } {
+    let dir = made_folder()?
+    let lock = locked(dir)?
+    let path = std.path.OsPath.from_str("$dir/log")
+    match try std.sys.Fs.open_mode_os(path, .ReadWriteCreateNoFollow, 0o600) {
+        .Ok(fd) => Log { dir, lock, fd }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move lock)
+            fail e
+        }
+    }
+}
+
+pub fn Log.close(move log: Log) needs { std.sys.Fs } {
+    let Log { lock, fd, .. } = move log
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.close_quiet(move lock)
+}
+
+/// The lock is on the folder: the log is replaced now and then, and a lock on it would be on the old one.
+/// Only one Caedes runs, so nobody has to wait for it.
+priv fn locked(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, cae.Failed } {
+    let fd = std.sys.Fs.open(dir, .Read)?
+    let done = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+    if done is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        if e.kind is .WouldBlock {
+            fail cae.Failed { what: "Another program is using the clipboard history" }
+        }
+        fail e.clone()
+    }
+    fd
+}
+
+pub fn Log.item(log: Log, id: u32) -> str { "${log.dir}/item-$id" }
+
+/// Goes through the records, the newest first.
+pub struct Walk {
+    /// Everything from here on has been visited.
+    end: u64
+    /// The part of the log in memory, and where it starts.
+    from: u64
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The same in small letters, for a search.
+    fold: bool = false
+    low: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Overwrite what is of no record, such as what a power cut left.
+    wipe: bool = false
+}
+
+pub fn Log.walk(log: Log) -> Walk needs { std.sys.Fs } fails { std.sys.IoError } {
+    let end = std.sys.Fs.size(log.fd)? / FOOT * FOOT
+    Walk { end, from: end }
+}
+
+pub fn Walk.next(mut w: Walk, log: Log) -> Option<Rec> needs { std.sys.Fs } fails { std.sys.IoError } {
+    while w.end >= FOOT {
+        if w.from > 0 && w.end - w.from < LINE + FOOT {
+            w.from = w.end - std.num.min(w.end, WINDOW)
+            w.buf.clear()
+            let _ = std.sys.Fs.read_at(log.fd, w.from, w.end - w.from, mut w.buf)?
+            if w.fold {
+                lower(w.buf, mut w.low)
+            }
+        }
+        let seen = w.buf.view_range(0, w.end - w.from)
+        let r = decode(seen, w.from)
+        if r is .Some(found) {
+            w.end = found.at
+            return r
+        }
+        w.end -= FOOT
+        if w.wipe && !seen[seen.len() - FOOT..seen.len()].all({ b => b == 0 }) {
+            blank(log.fd, w.end, FOOT)?
+        }
+    }
+    .None
+}
+
+/// The text of a record that `next` just gave.
+pub fn Walk.text(w: Walk, r: Rec) -> [u8] {
+    let at = r.at - w.from
+    w.buf.view_range(at, at + std.num.min(r.len.to_u64(), r.room()))
+}
+
+/// A copy with A to Z in small letters.
+priv fn lower(text: [u8], mut into: std.bytes.Bytes) {
+    // `resize` would fill it byte by byte.
+    into.clear()
+    into.push_bytes(text)
+    let out = into.slice_mut(0, text.len())
+    let i: u64 = 0
+    while i + 32 <= text.len() {
+        std.simd.u8x32.store_slice(std.simd.u8x32.to_ascii_lower(std.simd.u8x32.load_slice(text, i)), mut out, i)
+        i += 32
+    }
+    while i < text.len() {
+        out[i] = std.text.ascii_lower(text[i])
+        i += 1
+    }
+}
+
+pub fn Log.find(log: Log, id: u32) -> Option<Rec> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let w = log.walk()?
+    while w.next(log)? is .Some(r) {
+        if r.id == id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// The first `most` bytes of an item.
+pub fn Log.content(log: Log, r: Rec, most: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let n = std.num.min(most, r.len.to_u64())
+    let _ = if r.apart { read_range(log.item(r.id), 0, n, mut out)? } else { std.sys.Fs.read_at(log.fd, r.at, n, mut out)? }
+    out
+}
+
+/// Write a record at the end, or nothing of it.
+priv fn Log.append(log: Log, r: Rec, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = (std.sys.Fs.size(log.fd)? + FOOT - 1) / FOOT * FOOT
+    let done = try {
+        let _ = std.sys.Fs.write_at(log.fd, at, Rec { at, ..r.clone() }.encode(text))?
+        std.sys.Fs.sync(log.fd, .Ordered)?
+    }
+    if done.is_err() {
+        std.sys.Fs.truncate(log.fd, at)?
+    }
+    done?
+}
+
+priv fn Log.erase(log: Log, r: Rec) needs { std.sys.Fs } fails { std.sys.IoError } {
+    blank(log.fd, r.at, r.room() + FOOT)?
+    std.sys.Fs.sync(log.fd, .Ordered)?
+}
+
+// ---- one new copy
+
+/// Files a finished read, whose file is at `path` and goes away. The same content again moves to the
+/// front, with its id and pin. An empty copy, or one of white space only, is not kept. `app` names the
+/// program it came from, or is empty.
+pub fn keep(kind: Kind, path: str, app: str, now: u64) needs { Disk } fails { cae.Failed } {
+    try {
+        defer remove_wiped(path)?
+        let .Some((r, text)) = examine(kind, path)? else { return }
+        let log = Log.open()?
+        defer Log.close(move log)
+        log.add(Rec { app: app.clone(), ..r.clone() }, text, path, now)?
+    } catch {
+        std.sys.IoError { kind: why, .. } => fail failed(why)
+        cae.Failed { what } => fail cae.Failed { what }
+    }
+}
+
+/// See what the copy really is: its record, without id and time, and its text if that goes to the log.
+/// `.None` if it is not worth keeping.
+priv fn examine(kind: Kind, path: str) -> Option<(Rec, std.bytes.Bytes)> needs { std.sys.Fs } fails { std.sys.IoError, cae.Failed } {
+    let len = std.sys.Fs.stat(path)?.len
+    if len > kind.limit() {
+        fail cae.Failed { what: "This copy is too large to keep" }
+    }
+    if len == 0 {
+        return .None
+    }
+    let html = path.ends_with(".html")
+    let latin1 = path.ends_with(".latin1")
+    // These are kept in another form than they came in.
+    let remade = html || latin1 || kind == .Files
+    let text = std.bytes.Bytes.new()
+    let _ = read_range(path, 0, if remade { MAX_TEXT } else { SMALL }, mut text)?
+    if kind == .Image {
+        let format = sniff(text)
+        if format == 0 {
+            fail cae.Failed { what: "This kind of picture can't be kept" }
+        }
+        let (wide, high) = picture_size(format, text)
+        return .Some((Rec { id: 0, kind, len: len.to_u32(), time: 0, apart: true, format, wide: wide.to_u16(), high: high.to_u16() }, std.bytes.Bytes.new()))
+    }
+    let what: Kind = .Text
+    if html {
+        text = std.bytes.Bytes.from_vec(std.bytes.of_str(html_text(text)))
+    } else if latin1 {
+        text = std.bytes.Bytes.from_vec(std.bytes.of_str(latin1_text(text)))
+    } else if kind == .Files && file_list(text) is .Some(list) {
+        text = list.clone()
+        what = .Files
+    }
+    if remade {
+        len = text.len()
+    }
+    if len <= SMALL {
+        if std.bytes.trim_ascii(text.view_of()).is_empty() {
+            return .None
+        }
+        if what == .Text && is_link(text) {
+            what = .Link
+        }
+    }
+    let r = Rec { id: 0, kind: what, len: len.to_u32(), time: 0, apart: len > LINE || what == .Files }
+    if !r.apart {
+        return .Some((r, text))
+    }
+    if remade {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, text)?
+    }
+    .Some((r, std.bytes.Bytes.new()))
+}
+
+priv fn Log.add(log: Log, move r: Rec, text: [u8], path: str, now: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    r.time = std.num.min(now, 0xffffffff).to_u32()
+    // From the clock, so that the id of a deleted item is not given out again.
+    r.id = std.num.clamp(now, 1, 0xf0000000).to_u32()
+    let old: Vec<Rec> = []
+    let count: u64 = 0
+    let bytes: u64 = 0
+    let live: u64 = 0
+    let w = log.walk()?
+    while w.next(log)? is .Some(was) {
+        r.id = std.num.max(r.id, was.id + 1)
+        live += was.room() + FOOT
+        if !was.pinned {
+            count += 1
+            bytes += was.len.to_u64()
+        }
+        if was.kind == r.kind && was.len == r.len && was.apart == r.apart {
+            if if r.apart { same_files(log.item(was.id), path)? } else { w.text(was) == text } {
+                old.push(was.clone())
+            }
+        }
+    }
+    if !old.is_empty() {
+        r.id = old[0].id
+        r.pinned = old[0].pinned
+    }
+    if r.apart && old.is_empty() {
+        let fd = std.sys.Fs.open(path, .ReadWriteNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    log.append(r, text)?
+    if r.apart && old.is_empty() {
+        // Only now, so that no failure leaves content that no record names.
+        std.sys.Fs.rename(path, log.item(r.id))?
+    }
+    for was in old {
+        log.erase(was)?
+    }
+    if count > KEPT_ITEMS + SLACK || bytes > KEPT_BYTES + KEPT_BYTES / 10 || std.sys.Fs.size(log.fd)? > 2 * live + GAPS {
+        log.tidy(now, std.u32.MAX.to_u64())?
+    }
+}
+
+priv fn same_files(a: str, b: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let one = std.bytes.Bytes.with_capacity(SMALL)
+    let two = std.bytes.Bytes.with_capacity(SMALL)
+    let at: u64 = 0
+    loop {
+        one.clear()
+        two.clear()
+        let n = read_range(b, at, SMALL, mut two)?
+        // One that has gone missing is not the same.
+        let _ = read_range(a, at, SMALL, mut one) ?? 0
+        if one.view_of() != two.view_of() {
+            break false
+        }
+        if n == 0 {
+            break true
+        }
+        at += n
+    }
+}
+
+// ---- deleting
+
+/// Applies the limits: `days`, `KEPT_ITEMS` and `KEPT_BYTES`. Pinned items stay. Also clears up what a
+/// crash left behind, and closes the gaps in the log. To be called at start, then at most once a day.
+pub fn tidy(now: u64, days: u64) needs { Disk } fails { cae.Failed } {
+    try {
+        let log = Log.open()?
+        defer Log.close(move log)
+        log.tidy(now, days)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail failed(kind)
+        cae.Failed { what } => fail cae.Failed { what }
+    }
+}
+
+priv fn Log.tidy(log: Log, now: u64, days: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stay = log.clean(.Over { now, days })?
+    log.compact(stay)?
+}
+
+/// What a clean-up takes out.
+@derive(Copy)
+pub enum Out {
+    /// What is over the limits.
+    Over { now: u64, days: u64 }
+    Unpinned
+    One(u32)
+}
+
+/// Take items out for good, in place. Also everything else that no record names, whatever a crash or a
+/// failure left behind. Gives what stays, the newest first.
+pub fn Log.clean(log: Log, what: Out) -> Vec<Rec> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stay: Vec<Rec> = []
+    let ids: Set<u32> = Set.new()
+    let count: u64 = 0
+    let bytes: u64 = 0
+    let w = log.walk()?
+    w.wipe = true
+    while w.next(log)? is .Some(r) {
+        let len = r.len.to_u64()
+        // A failure while an item was copied again can leave it twice.
+        let twice = ids.contains(r.id)
+        let fits = match what {
+            .Over { now, days } => (r.pinned || now <= r.time.to_u64() + days * 86400 && count < KEPT_ITEMS && bytes + len <= KEPT_BYTES) && log.is_whole(r)
+            .Unpinned => r.pinned
+            .One(id) => r.id != id
+        }
+        if fits && !twice {
+            if !r.pinned {
+                count += 1
+                bytes += len
+            }
+            let _ = ids.insert(r.id)
+            stay.push(r.clone())
+            continue
+        }
+        // The content goes first: after a failure the item is still there to be deleted again.
+        if r.apart && !twice {
+            if r.kind == .Image { std.sys.Fs.remove(log.item(r.id)) ?? () } else { remove_wiped(log.item(r.id))? }
+        }
+        blank(log.fd, r.at, r.room() + FOOT)?
+    }
+    std.sys.Fs.sync(log.fd, .Ordered)?
+    let mine = arriving()
+    for e in std.sys.Fs.list(log.dir)? {
+        let parts = e.name.split("-")
+        let named = parts.len() > 1 && ids.contains((std.num.parse_u64(parts[1]) ?? 0).to_u32())
+        if e.name == "log" || e.name.starts_with(mine) || e.kind == .Dir || (named && (parts[0] == "item" || parts[0] == "picture")) {
+            continue
+        }
+        // A worker may rename or remove its preview at the same time.
+        if parts[0] == "picture" { std.sys.Fs.remove("${log.dir}/${e.name}") ?? () } else { remove_wiped("${log.dir}/${e.name}")? }
+    }
+    stay
+}
+
+pub fn Log.is_whole(log: Log, r: Rec) -> bool needs { std.sys.Fs } {
+    !r.apart || match try std.sys.Fs.stat(log.item(r.id)) {
+        .Ok(s) => s.len == r.len.to_u64()
+        // Only a file that is surely gone may cost the item.
+        .Err(e) => !(e.kind is .NotFound)
+    }
+}
+
+/// Close the gaps: write what stays to a new log and put it in the place of the old one, which is wiped.
+priv fn Log.compact(log: Log, stay: Vec<Rec>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(log.fd)?
+    let live = stay.fold(0u64, { (n: u64, r: Rec) -> u64 => n + r.room() + FOOT })
+    if size == live {
+        return
+    }
+    let new = std.sys.AtomicFile.create("${log.dir}/log", 0o600)?
+    let done = try log.write_to(stay, new)
+    if done is .Err(e) {
+        new.abort()
+        fail e.clone()
+    }
+    std.sys.AtomicFile.commit_durable(move new, .Ordered)?
+    blank(log.fd, 0, size)?
+    std.sys.Fs.sync(log.fd, .Ordered)?
+}
+
+priv fn Log.write_to(log: Log, stay: Vec<Rec>, to: std.sys.AtomicFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(WINDOW)
+    let at: u64 = 0
+    let i = stay.len()
+    while i > 0 {
+        i -= 1
+        let text = if stay[i].apart { std.bytes.Bytes.new() } else { log.content(stay[i], LINE)? }
+        let r = Rec { at, ..stay[i].clone() }
+        out.push_bytes(r.encode(text))
+        at += r.room() + FOOT
+        if out.len() >= WINDOW || i == 0 {
+            to.write_all(out)?
+            out.clear()
+        }
+    }
+}
+
+/// Pin an item or let go of it.
+pub fn Log.pin(log: Log, id: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = true
+    let w = log.walk()?
+    while w.next(log)? is .Some(r) {
+        if r.id != id {
+            continue
+        }
+        if std.mem.replace(mut first, false) {
+            let _ = std.sys.Fs.write_at(log.fd, r.at, Rec { pinned: !r.pinned, ..r.clone() }.encode(w.text(r)))?
+            std.sys.Fs.sync(log.fd, .Ordered)?
+        } else {
+            log.erase(r)?
+        }
+    }
+}
+
+// ---- reading
+
+/// The newest text in the history, at most `most` bytes of it, or an empty one.
+pub fn newest_text(most: u64) -> str needs { Disk } {
+    find_newest(most) ?? ""
+}
+
+priv fn find_newest(most: u64) -> str needs { Disk } fails { std.sys.IoError, cae.Failed } {
+    let log = Log.open()?
+    defer Log.close(move log)
+    let w = log.walk()?
+    while w.next(log)? is .Some(r) {
+        if r.kind == .Text || r.kind == .Link {
+            return whole_letters(log.content(r, most)?, r.len.to_u64() > most)
+        }
+    }
+    ""
+}
+
+/// Bytes as text. `cut`: they are the start of something longer, so half a letter at the end goes.
+priv fn whole_letters(raw: [u8], cut: bool) -> str {
+    let s = std.text.from_utf8_lossy(raw)
+    if cut && s.ends_with("\u{fffd}") { s[0..s.len() - 3].clone() } else { s }
+}

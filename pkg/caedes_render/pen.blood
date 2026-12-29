@@ -1,0 +1,221 @@
+/// The strokes that `layout.blood` and `form.blood` draw with.
+namespace cae.render
+
+priv const REGULAR: i32 = 0
+priv const MEDIUM: i32 = 1
+priv const BOLD: i32 = 2
+
+/// Draws in design units onto a frame of real pixels.
+priv struct Pen {
+    f: cae.Frame
+    scale: i32
+    percent: i32
+    c: cae.Colors
+    m: cae.Metrics
+}
+
+/// Text style: size in design units, weight and colour.
+@derive(Copy)
+priv struct Style {
+    size: i32
+    face: i32 = REGULAR
+    color: u32
+}
+
+priv fn px(p: Pen, v: i32) -> i32 {
+    (v * p.scale + 60) / 120
+}
+
+priv fn size64(p: Pen, size: i32) -> i32 {
+    size * 64 * p.scale / 120 * p.percent / 100
+}
+
+/// A side of 0 becomes one real pixel.
+priv fn rect(p: Pen, x: i32, y: i32, w: i32, h: i32) -> cae.Rect {
+    let x0 = px(p, x)
+    let y0 = px(p, y)
+    cae.Rect { x: x0, y: y0, w: std.num.max(px(p, x + w) - x0, 1), h: std.num.max(px(p, y + h) - y0, 1) }
+}
+
+priv fn shape(mut p: Pen, kind: u32, r: cae.Rect, a: i32, b: i32, color: u32) {
+    p.f.ops.push(cae.Op { kind, x: r.x, y: r.y, w: r.w, h: r.h, a, b, color })
+}
+
+/// With a side of 0, a hairline.
+priv fn fill(mut p: Pen, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) {
+    let r = rect(p, x, y, w, h)
+    let a = px(p, radius)
+    shape(mut p, cae.OP_FILL, r, a, 0, color)
+}
+
+/// The selection: rounded, with our cut corner.
+priv fn select(mut p: Pen, x: i32, y: i32, w: i32, h: i32) {
+    let r = rect(p, x, y, w, h)
+    let a = px(p, p.m.row_radius)
+    let b = px(p, p.m.cut)
+    shape(mut p, cae.OP_FILL, r, a, b, p.c.selection)
+}
+
+priv fn stroke(mut p: Pen, x: i32, y: i32, w: i32, h: i32, radius: i32, line: i32, color: u32) {
+    let r = rect(p, x, y, w, h)
+    let a = px(p, radius)
+    shape(mut p, cae.OP_STROKE, r, a, line * 64, color)
+}
+
+/// The back of the menu and of the dialog.
+priv fn card(mut p: Pen, x: i32, y: i32, w: i32, h: i32) {
+    fill(mut p, x, y, w, h, 10, p.c.surface)
+    stroke(mut p, x, y, w, h, 10, 1, p.c.surface_border)
+    hit(mut p, x, y, w, h, .Panel)
+}
+
+priv fn clip(mut p: Pen, x: i32, y: i32, w: i32, h: i32) {
+    let r = rect(p, x, y, w, h)
+    shape(mut p, cae.OP_CLIP, r, 0, 0, 0)
+}
+
+priv fn unclip(mut p: Pen) {
+    p.f.ops.push(cae.Op { kind: cae.OP_CLIP })
+}
+
+priv fn hit(mut p: Pen, x: i32, y: i32, w: i32, h: i32, target: cae.Target) {
+    let r = rect(p, x, y, w, h)
+    p.f.hits.push(cae.Hit { rect: r, target })
+}
+
+/// Width in design units, rounded up.
+priv fn width(p: Pen, s: str, st: Style) -> i32 needs { cae.Shell } {
+    if s.is_empty() { return 0 }
+    (cae.Shell.measure(s, size64(p, st.size), st.face) * 120 + p.scale - 1) / p.scale
+}
+
+/// One line of text centred on `cy`, at most `most` wide (0: no limit). `x` is its left edge.
+priv fn text(mut p: Pen, s: str, x: i32, cy: i32, most: i32, st: Style) {
+    marked(mut p, s, x, cy, most, st, 0, 0)
+}
+
+priv fn marked(mut p: Pen, s: str, x: i32, cy: i32, most: i32, st: Style, mask: u64, color2: u32) {
+    if s.is_empty() || most < 0 { return }
+    let from = p.f.text.len()
+    p.f.text.push_str(s)
+    let a = size64(p, st.size)
+    p.f.ops.push(cae.Op {
+        kind: cae.OP_TEXT
+        x: px(p, x)
+        // Capitals are about 0.7 of the size, so half of that below the middle is the baseline.
+        y: px(p, cy) + a * 36 / 6400
+        w: px(p, most)
+        a
+        b: st.face
+        color: st.color
+        color2
+        len: s.len().to_u32()
+        from
+        mask
+    })
+}
+
+/// Text around `cx`, at most `most` wide (0: no limit).
+priv fn centred(mut p: Pen, s: str, cx: i32, cy: i32, most: i32, st: Style) needs { cae.Shell } {
+    let w = width(p, s, st)
+    let shown = if most > 0 { std.num.min(w, most) } else { w }
+    text(mut p, s, cx - shown / 2, cy, most, st)
+}
+
+/// Text that ends at `right`. Returns its left edge.
+priv fn right_text(mut p: Pen, s: str, right: i32, cy: i32, st: Style) -> i32 needs { cae.Shell } {
+    let left = right - width(p, s, st)
+    text(mut p, s, left, cy, 0, st)
+    left
+}
+
+priv fn lines(mut p: Pen, all: Vec<str>, x: i32, cy: i32, step: i32, most: i32, st: Style) {
+    for i in 0..all.len() {
+        text(mut p, all[i], x, cy + i.to_i32() * step, most, st)
+    }
+}
+
+/// Break text into lines no wider than `room`, at most `most` of them. Words longer than a line
+/// are left for the drawing to cut.
+priv fn wrap(p: Pen, s: str, room: i32, st: Style, most: u64) -> Vec<str> needs { cae.Shell } {
+    let out: Vec<str> = []
+    for para in s.split("\n") {
+        let cur = ""
+        for word in para.split(" ") {
+            if out.len() >= most { return out }
+            let next = if cur.is_empty() { word.clone() } else { "$cur $word" }
+            if !cur.is_empty() && width(p, next, st) > room {
+                out.push(move cur)
+                cur = word.clone()
+            } else {
+                cur = move next
+            }
+        }
+        if out.len() >= most { return out }
+        out.push(move cur)
+    }
+    out
+}
+
+/// A line icon in a box of `size` centred on `cx`, `cy`.
+priv fn glyph_at(mut p: Pen, name: str, cx: i32, cy: i32, size: i32, color: u32) {
+    let path = glyph(name)
+    let w = px(p, size)
+    let from = p.f.text.len()
+    p.f.text.push_str(path)
+    let b = match name {
+        "drop" => 0
+        "slash" => w * 64 * 26 / 240
+        // 1.6 units thick at any size.
+        _ => w * 64 * 16 / 240
+    }
+    p.f.ops.push(cae.Op { kind: cae.OP_PATH, x: px(p, cx) - w / 2, y: px(p, cy) - w / 2, w, b, color, len: path.len().to_u32(), from })
+}
+
+/// Our mark: a drop, cut once.
+priv fn brand(mut p: Pen, cx: i32, cy: i32, size: i32, behind: u32) {
+    glyph_at(mut p, "drop", cx, cy, size, p.c.brand)
+    glyph_at(mut p, "slash", cx, cy, size, behind)
+}
+
+priv fn icon(mut p: Pen, i: cae.Icon, cx: i32, cy: i32, size: i32, color: u32) needs { cae.Shell, Icons } {
+    match i {
+        .None => {}
+        .Line(name) => glyph_at(mut p, name, cx, cy, size, color)
+        .Theme(name) => {
+            let w = px(p, size + 4)
+            if Icons.find(name, w) is .Some(from) {
+                p.f.ops.push(cae.Op { kind: cae.OP_IMAGE, x: px(p, cx) - w / 2, y: px(p, cy) - w / 2, w, h: w, from })
+            } else {
+                glyph_at(mut p, "windows", cx, cy, size, color)
+            }
+        }
+        .Text(s) => centred(mut p, s, cx, cy, 0, Style { size, color })
+    }
+}
+
+/// Key caps for a shortcut, ending at `right`. Returns their left edge.
+priv fn caps(mut p: Pen, keys: str, right: i32, cy: i32) -> i32 needs { cae.Shell } {
+    let st = Style { size: p.m.text_cap, color: p.c.on_keycap }
+    let parts = keys.split("+")
+    let x = right + 8
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        let picture = match parts[i] {
+            "Enter" => "enter"
+            "Shift" => "shift"
+            _ => ""
+        }
+        let inner = if picture.is_empty() { width(p, parts[i], st) } else { 10 }
+        let w = std.num.max(inner + 10, 20)
+        x -= w + 8
+        fill(mut p, x, cy - 10, w, 20, 5, p.c.keycap)
+        if picture.is_empty() {
+            text(mut p, parts[i], x + (w - inner) / 2, cy, 0, st)
+        } else {
+            glyph_at(mut p, picture, x + w / 2, cy, 12, p.c.on_keycap)
+        }
+    }
+    x
+}

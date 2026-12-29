@@ -1,0 +1,558 @@
+/// Application icons. The panel's process never opens an icon theme: a short-lived worker draws every
+/// icon into one file, and the panel keeps only the names.
+///
+/// How the app uses this:
+/// 1. `look` gives the text for the theme and colours; `stale` tells whether the file must be made again.
+/// 2. If so, `request` writes what is wanted to `~/.cache/caedes/icons.want`, and the app runs
+///    `caedes worker icons`, which calls `worker`. That replaces `icon_file()` by a rename.
+/// 3. `File` notices the new file at the next frame, so the app only has to draw one.
+///
+/// The icon file: a line `caedes-icons 1 START`, a line `PIXELS STAMP LOOK`, a line `NAME<tab>N` for
+/// each icon, with `-` for one that could not be found or drawn and `?` for one that took too long and
+/// is tried again when Caedes next looks, then from byte START the pixels:
+/// squares of PIXELS by PIXELS, premultiplied, icon N at START + N * PIXELS * PIXELS * 4.
+namespace cae.apps
+
+pub shareable extern service Draw {
+    fn has_svg() -> i32 = "cae_apps_has_svg";
+    fn draw(paths: [u8], size: u32, css: [u8], mut out: [u8], mut ok: [u8]) -> i32 = "cae_apps_draw";
+}
+
+/// Limits: the names are kept in memory all day, the pixels while the worker runs and on disk.
+priv const MAX_NAMES: u64 = 2048
+priv const MAX_HEADER: u64 = 256 * 1024
+priv const MAX_PIXELS: u64 = 32 * 1024 * 1024
+priv const MAX_SIDE: i32 = 256
+
+/// Limits on a theme: how many themes it may lead to, and how large its index is.
+priv const MAX_THEMES: u64 = 16
+priv const MAX_INDEX: u64 = 1024 * 1024
+
+priv fn cache_dir() -> str needs { std.sys.Env } {
+    cae.file.folder("XDG_CACHE_HOME", ".cache") ?? ""
+}
+
+/// Where the drawn icons are.
+pub fn icon_file() -> str needs { std.sys.Env } {
+    std.path.join(cache_dir(), "icons")
+}
+
+priv fn want_file() -> str needs { std.sys.Env } {
+    std.path.join(cache_dir(), "icons.want")
+}
+
+/// The text and background colours that symbolic icons take, and the icon theme: `icons` from the
+/// config, or Plasma's if that is empty.
+pub fn look(icons: str, t: cae.Theme) -> str needs { std.sys.Fs, std.sys.Env } {
+    let name = if icons.is_empty() { kde_setting("Icons", "Theme") } else { icons.clone() }
+    if !is_theme_name(name) {
+        name = "breeze"
+    }
+    "${hex(t.colors.text)} ${hex(t.colors.background)} $name"
+}
+
+priv fn hex(color: u32) -> str {
+    let s = "#"
+    s.push_hex_u64((color & 0xffffff).to_u64(), 6)
+    s
+}
+
+priv fn is_theme_name(s: str) -> bool {
+    !s.is_empty() && s.len() < 200 && !s.starts_with(".") && !s.contains("/") && icon_name(s) != ""
+}
+
+/// Ask the next `worker` for these icons.
+pub fn request(names: Vec<str>, pixels: i32, theme: str) needs { std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    let out = "$pixels $theme\n"
+    for n in names {
+        out.push(n)
+        out.push("\n")
+    }
+    save(want_file(), std.bytes.of_str(out))?
+}
+
+/// Replace a file in the cache folder; only the user may read it.
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    let done = try save_as(path, "$path.new", bytes)
+    if done is .Err(_) {
+        fail cae.Failed { what: "The icons can't be saved in the cache folder" }
+    }
+}
+
+priv fn save_as(path: str, temp: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = cache_dir()
+    if (try std.sys.Fs.stat(dir)) is .Err(_) {
+        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    }
+    // One left behind by a crash may have other rights or be a link.
+    let _ = try std.sys.Fs.remove(temp)
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close_quiet(move fd)
+    written?
+    std.sys.Fs.rename(temp, path)?
+}
+
+/// What the worker looked at, and what it was like then: a line `MODIFIED.INODE.SIZE PATH` for every
+/// folder, index and picture used, or `- PATH` for what was not there. Kept in a file beside the icons,
+/// so that `stale` can see whether anything changed without looking for icons again.
+priv struct Seen {
+    text: str = ""
+    paths: Set<str> = Set.new()
+}
+
+/// Bytes of that file. Breeze and hicolor come to about 60 KB. What is past the limit goes unnoticed.
+priv const MAX_SEEN: u64 = 1024 * 1024
+
+priv fn seen_file() -> str needs { std.sys.Env } {
+    std.path.join(cache_dir(), "icons.seen")
+}
+
+priv fn state_of(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(s) { "${s.modified.ns}.${s.inode}.${s.len}" } else { "-" }
+}
+
+/// Take a path down, before it is read. Of a missing one the first missing folder says as much, and
+/// spares a line for each folder of a theme that is not there.
+priv fn Seen.note(mut x: Seen, path: str) needs { std.sys.Fs } {
+    let at = path.clone()
+    let state = state_of(at)
+    while state == "-" {
+        let up = std.path.parent(at) ?? break
+        if up == at || state_of(up) != "-" {
+            break
+        }
+        at = up
+    }
+    if !at.contains("\n") && x.text.len() + at.len() + 70 < MAX_SEEN && x.paths.insert(at.clone()) {
+        x.text.push("$state $at\n")
+    }
+}
+
+/// Whether all that the worker looked at is as it was.
+priv fn same_as(text: str) -> bool needs { std.sys.Fs } {
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\n", at) ?? return false
+        let space = text.find_from(" ", at) ?? return false
+        if space >= end || state_of(text[space + 1..end]) != text[at..space] {
+            return false
+        }
+        at = end + 1
+    }
+    true
+}
+
+priv fn stamp(seen: [u8]) -> str {
+    let s = ""
+    s.push_hex_u64(std.hash.xxh64(seen, 0), 16)
+    s
+}
+
+/// The theme's name after the two colours, or empty for text that `look` did not make.
+priv fn theme_of(look: str) -> str {
+    let parts = look.split(" ")
+    if parts.len() < 3 || parts[0].len() != 7 || parts[1].len() != 7 {
+        return ""
+    }
+    let name = look[16..look.len()]
+    if is_theme_name(name) { name.clone() } else { "" }
+}
+
+priv fn icon_dirs() -> Vec<str> needs { std.sys.Env } {
+    let data = data_dirs()
+    let out: Vec<str> = []
+    for d in data {
+        out.push(std.path.join(d, "icons"))
+        if out.len() == 1 && std.sys.Env.var("HOME") is .Some(h) && h.starts_with("/") {
+            out.push(std.path.join(h, ".icons"))
+        }
+    }
+    out
+}
+
+/// The best file found for each wanted name so far.
+priv struct Hunt {
+    /// Real pixels wanted.
+    pixels: i32
+    svg: bool
+    at: Map<str, u64>
+    best: Vec<Pick>
+    /// How many names have no file yet.
+    left: u64
+    seen: Seen = Seen {}
+}
+
+priv struct Pick {
+    path: str = ""
+    /// Lower is better. Below 0 is settled: an earlier theme had it.
+    score: i32 = 2147483647
+}
+
+/// One folder of a theme, as its section in `index.theme` describes it.
+@derive(Copy)
+priv struct Folder {
+    size: i32 = 0
+    min: i32 = 0
+    max: i32 = 0
+    threshold: i32 = 2
+    scale: i32 = 1
+    /// The first letter of `Fixed`, `Scalable` or `Threshold`.
+    kind: u8 = 0x54
+}
+
+/// How badly the folder fits `p` pixels: 0 inside its range. A larger picture shrinks well, so it beats
+/// any smaller one.
+priv fn Folder.distance(f: Folder, p: i32) -> i32 {
+    let (lo, hi) = match f.kind {
+        'S' => (if f.min > 0 { f.min } else { f.size }, if f.max > 0 { f.max } else { f.size })
+        'F' => (f.size, f.size)
+        _ => (f.size - f.threshold, f.size + f.threshold)
+    }
+    if p < lo { lo - p } else if p > hi { 10000 + p - hi } else { 0 }
+}
+
+/// Find a file for each name: the theme, those it inherits from, then the fallbacks of the specification.
+priv fn lookup(names: Vec<str>, pixels: i32, theme: str, svg: bool, mut seen: Seen) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let h = Hunt { pixels, svg, at: Map.new(), best: [], left: 0, seen: seen.clone() }
+    for n in names {
+        h.at.insert(n.clone(), h.best.len())
+        if n.starts_with("/") {
+            h.best.push(Pick { path: n.clone(), score: -1 })
+        } else {
+            h.best.push(Pick {})
+            h.left += 1
+        }
+    }
+    let bases = icon_dirs()
+    let queue: Vec<str> = [theme.clone()]
+    let i: u64 = 0
+    while i < queue.len() {
+        let name = queue[i].clone()
+        h.theme(bases, name, mut queue)
+        i += 1
+    }
+    for last in ["hicolor", "breeze"] {
+        if !queue.contains(last) {
+            h.theme(bases, last, mut queue)
+        }
+    }
+    h.scan("/usr/share/pixmaps", 0, 256)
+    for p in h.best {
+        if !p.path.is_empty() {
+            h.seen.note(p.path)
+        }
+    }
+    seen = h.seen.clone()
+    h.best.map { p => p.path.clone() }
+}
+
+priv fn Hunt.theme(mut h: Hunt, bases: Vec<str>, name: str, mut queue: Vec<str>) needs { std.sys.Fs } {
+    if h.left == 0 {
+        return
+    }
+    let text = std.bytes.Bytes.new()
+    for b in bases {
+        h.seen.note("$b/$name/index.theme")
+        text = std.sys.Fs.read_regular_bounded("$b/$name/index.theme", MAX_INDEX) ?? continue
+        break
+    }
+    let ini = Ini {}
+    let folder = Folder {}
+    let group = ""
+    loop {
+        let next = ini.next(text)
+        if next is .None || ini.group != group {
+            // Folders for doubled scales repeat the designs of the others.
+            if folder.size > 0 && folder.scale == 1 && !group.contains("..") {
+                for b in bases {
+                    h.scan("$b/$name/$group", folder.distance(h.pixels), if folder.kind == 'S' { 256 } else { folder.size })
+                }
+            }
+            folder = Folder {}
+            group = ini.group.clone()
+        }
+        let p = next ?? break
+        let raw = p.raw(text)
+        match p.name(text) {
+            "Size" => folder.size = number(raw)
+            "MinSize" => folder.min = number(raw)
+            "MaxSize" => folder.max = number(raw)
+            "Threshold" => folder.threshold = number(raw)
+            "Scale" => folder.scale = number(raw)
+            "Type" => folder.kind = if raw.len > 0 { raw[0] } else { 'T' }
+            "Inherits" => {
+                for t in unescape(raw).split(",") {
+                    let parent = t.trim()
+                    // hicolor comes last, whatever the theme says.
+                    if is_theme_name(parent) && parent != "hicolor" && queue.len() < MAX_THEMES && !queue.contains(parent) {
+                        queue.push(parent)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for p in mut h.best {
+        if !p.path.is_empty() {
+            p.score = -1
+        }
+    }
+}
+
+priv fn number(raw: [u8]) -> i32 {
+    let n: i32 = 0
+    for b in raw {
+        if b < '0' || b > '9' || n > 10000 {
+            break
+        }
+        n = n * 10 + (b - '0').to_i32()
+    }
+    n
+}
+
+/// Offer every icon in a folder to the names that want it.
+priv fn Hunt.scan(mut h: Hunt, dir: str, distance: i32, size: i32) needs { std.sys.Fs } {
+    // The best that a picture from here could score, against the worst we have: most folders of a theme
+    // can be passed over once every name has a good one.
+    let least = if h.svg && distance >= 10000 { distance - 9000 } else { distance * 2 }
+    let worst: i32 = -1
+    for p in h.best {
+        worst = std.num.max(worst, p.score)
+    }
+    if least >= worst {
+        return
+    }
+    h.seen.note(dir)
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let dot = e.name.rfind(".") ?? continue
+        let png = e.name.ends_with(".png")
+        if e.kind == .Dir || !png && !(h.svg && (e.name.ends_with(".svg") || e.name.ends_with(".svgz"))) {
+            continue
+        }
+        let i = h.at.get_str(e.name[0..dot]) ?? continue
+        // A small SVG still scales up; at the same distance an SVG beats a PNG.
+        let score = if png { distance * 2 + 1 } else if distance >= 10000 { distance - 9000 } else { distance * 2 }
+        // 32 to 29 pixels blurs, 48 or more shrinks well.
+        if png && size > h.pixels && size * 2 < h.pixels * 3 {
+            score += 1000
+        }
+        if score < h.best[i].score {
+            if h.best[i].path.is_empty() {
+                h.left -= 1
+            }
+            h.best[i] = Pick { path: "$dir/${e.name}", score }
+        }
+    }
+}
+
+/// The names in the icon file, ready to search.
+priv struct Index {
+    /// `<newline>NAME<tab>N` for each, and a newline.
+    names: str = "\n"
+    start: u64 = 0
+    pixels: i32 = 0
+    stamp: str = ""
+    look: str = ""
+    /// The size of the whole file.
+    len: u64 = 0
+    inode: u64 = 0
+    modified: i64 = 0
+}
+
+/// How the icon file starts. Eight digits and a line break follow.
+priv const SIGN: str = "caedes-icons 1 "
+
+/// Read the front of the icon file. An index without names for anything that is not one.
+priv fn read_index() -> Index needs { std.sys.Fs, std.sys.Env } {
+    let x = Index {}
+    let fd = std.sys.Fs.open(icon_file(), .ReadNonBlockNoFollow) ?? return x
+    defer std.sys.Fs.close_quiet(move fd)
+    let s = std.sys.Fs.stat_fd(fd) ?? return x
+    if s.kind != .File {
+        return x
+    }
+    x.len = s.len
+    x.inode = s.inode
+    x.modified = s.modified.ns
+    let text = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, MAX_HEADER, mut text) ?? return x
+    let raw = text.view_of()
+    let from = SIGN.len() + 9
+    if raw.len < from || raw[0..SIGN.len()] != std.bytes.of_str(SIGN) {
+        return x
+    }
+    let start = std.num.parse_u64(std.text.from_utf8_lossy(raw[SIGN.len()..from - 1])) ?? 0
+    if start <= from || start > raw.len {
+        return x
+    }
+    let head = std.text.from_utf8_lossy(raw[from..start])
+    let end = head.find("\n") ?? return x
+    let line = head[0..end].clone()
+    let words = line.split(" ")
+    if words.len() < 3 {
+        return x
+    }
+    let pixels = number(std.bytes.of_str(words[0]))
+    if pixels < 1 || pixels > MAX_SIDE {
+        return x
+    }
+    let look = line[words[0].len() + words[1].len() + 2..end].clone()
+    Index { names: head[end..head.len()].clone(), start, pixels, stamp: words[1].clone(), look, ..x }
+}
+
+/// What the file says of a name: nothing, or a number, `-` or `?`.
+priv fn Index.said(x: Index, name: str) -> str {
+    let key = "\n$name\t"
+    let at = x.names.find(key) ?? return ""
+    let end = x.names.find_from("\n", at + key.len()) ?? return ""
+    x.names[at + key.len()..end].clone()
+}
+
+/// Where the pixels of an icon are.
+priv fn Index.find(x: Index, name: str) -> Option<u64> {
+    let n = std.num.parse_u64(x.said(name)) ?? return .None
+    let one = x.pixels.to_u64() * x.pixels.to_u64() * 4
+    // A file cut short must not give rubbish.
+    if n < MAX_NAMES && x.start + (n + 1) * one <= x.len { .Some(x.start + n * one) } else { .None }
+}
+
+/// Names the worker can take, each once. Others never get an icon, so they do not make the file stale.
+priv fn drawable(names: Vec<str>, pixels: i32) -> Vec<str> {
+    let one = pixels.to_u64() * pixels.to_u64() * 4
+    let most = if one == 0 { 0 } else { std.num.min(MAX_NAMES, MAX_PIXELS / one) }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let bytes: u64 = 256 + 4096
+    for n in names {
+        // The name, a tab, its number and a newline.
+        bytes += n.len() + 6
+        if out.len() == most || bytes > MAX_HEADER {
+            break
+        }
+        if !n.is_empty() && icon_name(n) != "" && seen.insert(n.clone()) {
+            out.push(n.clone())
+        }
+    }
+    out
+}
+
+/// Whether the icon file is missing or out of date for these names, size, theme and colours.
+/// `theme` is what `look` gives.
+pub fn stale(names: Vec<str>, pixels: i32, theme: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let x = read_index()
+    if x.pixels != pixels || x.look != theme {
+        return true
+    }
+    let seen = std.sys.Fs.read_regular_bounded_nofollow(seen_file(), MAX_SEEN) ?? return true
+    if x.stamp != stamp(seen) || !same_as(std.text.from_utf8_lossy(seen)) {
+        return true
+    }
+    for n in drawable(names, pixels) {
+        let said = x.said(n)
+        if said.is_empty() || said == "?" {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs in the short-lived `caedes worker icons` process: draws every icon that `request` asked for into
+/// one file and renames it into place.
+pub fn worker() needs { Draw, std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    let text = std.sys.Fs.read_regular_bounded_nofollow(want_file(), 4 * 1024 * 1024) ?? std.bytes.Bytes.new()
+    let lines = std.text.from_utf8_lossy(text).split("\n")
+    let head = lines[0].clone()
+    let space = head.find(" ") ?? 0
+    let pixels = number(std.bytes.of_str(head))
+    let look = if space > 0 { head[space + 1..head.len()].clone() } else { "" }
+    if pixels < 1 || pixels > MAX_SIDE || theme_of(look).is_empty() {
+        fail cae.Failed { what: "There is no request for icons" }
+    }
+    let _ = try lines.remove(0)
+    let names = drawable(lines, pixels)
+    let seen = Seen {}
+    // Without librsvg only PNG icons are drawn, so its arrival counts too.
+    for lib in ["/usr/lib/librsvg-2.so.2", "/usr/lib64/librsvg-2.so.2"] {
+        seen.note(lib)
+    }
+    let paths = lookup(names, pixels, theme_of(look), Draw.has_svg() != 0, mut seen)
+    let now = stamp(std.bytes.of_str(seen.text))
+    let files = std.bytes.Bytes.new()
+    for p in paths {
+        files.push_str(p)
+        files.push_byte(0)
+    }
+    let one = pixels.to_u64() * pixels.to_u64() * 4
+    let all = Vec.filled(one * paths.len(), 0u8)
+    let ok = Vec.filled(paths.len(), 0u8)
+    if Draw.draw(files, pixels.to_u32(), css(look), mut all, mut ok) != 0 {
+        fail cae.Failed { what: "The icons could not be drawn" }
+    }
+    let table = "$pixels $now $look\n"
+    let drawn: u64 = 0
+    for i in 0..names.len() {
+        if ok[i] == 1 {
+            table.push("${names[i]}\t$drawn\n")
+            drawn += 1
+        } else {
+            table.push("${names[i]}\t${if ok[i] == 2 { "?" } else { "-" }}\n")
+        }
+    }
+    let start = SIGN.len() + 9 + table.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str(SIGN)
+    out.push_str(std.text.repeat("0", 8 - "$start".len()))
+    out.push_str("$start")
+    out.push_byte('\n')
+    out.push_str(table)
+    for i in 0..names.len() {
+        if ok[i] == 1 {
+            out.push_bytes(all[i * one..(i + 1) * one])
+        }
+    }
+    save(seen_file(), std.bytes.of_str(seen.text))?
+    save(icon_file(), out)?
+}
+
+/// Give the classes that Breeze marks its line drawings with the colours of our panel. `!important`,
+/// since the icon's own style sheet would win otherwise.
+priv fn css(look: str) -> str {
+    let (text, back) = (look[0..7].clone(), look[8..15].clone())
+    let out = ""
+    for c in ["Text", "ViewText", "ButtonText"] {
+        out.push(".ColorScheme-$c{color:$text !important}")
+    }
+    for c in ["Background", "ViewBackground", "ButtonBackground"] {
+        out.push(".ColorScheme-$c{color:$back !important}")
+    }
+    out
+}
+
+priv fn no_index() -> std.sync.Mutex<Index> {
+    std.sync.Mutex.new(Index {})
+}
+
+/// Finds icons in that file. The index, `MAX_HEADER` bytes at most, is all that stays in memory; the
+/// rasteriser reads the pixels from disk. When the file was replaced this reads its index again and
+/// hands the new file to the rasteriser, so that offsets and pixels are always of the same file.
+pub layer File: cae.render.Icons needs { cae.Shell, std.sys.Fs, std.sys.Env } {
+    let state: std.sync.Mutex<Index> = no_index()
+
+    fn find(name: str, size: i32) -> Option<u64> {
+        let path = icon_file()
+        let now = std.sys.Fs.stat(path) ?? return .None
+        let same = state.with { mut x => x.inode == now.inode && x.modified == now.modified.ns && x.len == now.len }
+        if !same {
+            let fresh = read_index()
+            if !cae.Shell.picture(0, path) {
+                return .None
+            }
+            state.with { mut x => x = fresh.clone() }
+        }
+        state.with { mut x =>
+            if x.pixels == size { x.find(name) } else { .None }
+        }
+    }
+}

@@ -1,0 +1,207 @@
+/// The settings screen. It never writes: a change leaves as `.Set` with a key of `cae.config`, the
+/// app saves it and hands the new settings back through `changed`.
+namespace cae.settings
+
+pub const VERSION: str = "0.1.0"
+
+pub struct Settings {
+    priv config: cae.Config
+    priv themes: Vec<cae.Swatch>
+    /// What is wrong in the settings file. Set it again after every reload.
+    pub warnings: Vec<str>
+    /// Path of the settings file, from `cae.config.path`. Empty leaves out the button to open it.
+    pub file: str = ""
+    /// Titles of the items that have an alias, by id. An item without one shows its id.
+    pub titles: Vec<(str, str)> = []
+    priv tab: u64 = 0
+    /// The row that receives typing, or empty.
+    priv editing: str = ""
+}
+
+pub fn Settings.new(config: cae.Config, themes: Vec<cae.Swatch>, warnings: Vec<str>) -> Settings {
+    Settings { config: config.clone(), themes: themes.clone(), warnings: warnings.clone() }
+}
+
+/// Take over the settings after a save or an edit on disk. Editing goes on if its row still exists.
+pub fn Settings.changed(mut s: Settings, config: cae.Config) {
+    s.config = config.clone()
+    if row(s, s.editing) is .None {
+        s.editing = ""
+    }
+}
+
+pub impl cae.Command for Settings {
+    fn view(c: Settings, query: str) -> cae.View {
+        let rows = rows(c)
+        for r in mut rows {
+            if r.id == c.editing && r.control is .Field(_) {
+                r.control = .Field(query.clone())
+            }
+        }
+        let form = cae.Form {
+            heading: "Settings"
+            tabs: [
+                cae.Tab { id: "general", title: "General", icon: .Line("gear") }
+                cae.Tab { id: "appearance", title: "Appearance", icon: .Line("brush") }
+                cae.Tab { id: "shortcuts", title: "Shortcuts", icon: .Line("keyboard") }
+                cae.Tab { id: "advanced", title: "Advanced", icon: .Line("shield") }
+                cae.Tab { id: "about", title: "About", icon: .Line("info") }
+            ]
+            tab: c.tab
+            rows
+            about: if c.tab == ABOUT { .Some(about()) } else { .None }
+            editing: c.editing.clone()
+        }
+        cae.View { status: "Settings", form: .Some(form) }
+    }
+
+    /// A form has no Actions menu.
+    fn actions(c: Settings, item: str) -> Vec<cae.Action> {
+        let _ = (c.tab, item.len())
+        []
+    }
+
+    fn run(mut c: Settings, action: str, item: str, query: str) -> cae.Effect {
+        if action == "back" {
+            return .Back
+        }
+        if numbered(action, "tab:") is .Some(at) {
+            c.editing = ""
+            c.tab = if at <= ABOUT { at } else { 0 }
+            return .Refresh
+        }
+        let was = std.mem.replace(mut c.editing, "")
+        if action == "save" {
+            // A reload may have moved the rows, so what is saved is the row the typing began in.
+            return if row(c, was) is .Some(r) { finish(mut c, r, query) } else { .Refresh }
+        }
+        let .Some(r) = row(c, item) else { return .Refresh }
+        match action {
+            "use" => use_row(mut c, r)
+            "less" => step(c.config, r, false)
+            "more" => step(c.config, r, true)
+            "keys" if was == item => finish(mut c, r, query)
+            _ => if numbered(action, "pick:") is .Some(at) && r.control is .Swatches { items, .. } && at < items.len() {
+                set(r.id, items[at].id)
+            } else {
+                .Refresh
+            }
+        }
+    }
+}
+
+priv const ABOUT: u64 = 4
+
+priv fn set(key: str, value: str) -> cae.Effect {
+    .Set { key: key.clone(), value: value.clone() }
+}
+
+/// The number after `prefix`, if `action` is that and nothing else.
+priv fn numbered(action: str, prefix: str) -> Option<u64> {
+    let rest = std.text.strip_prefix(action, prefix) ?? return .None
+    try { .Some(std.num.parse_u64(rest)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+}
+
+priv fn row(c: Settings, id: str) -> Option<cae.Row> {
+    for r in rows(c) {
+        if r.id == id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// Enter, Space or a click on a row.
+priv fn use_row(mut c: Settings, r: cae.Row) -> cae.Effect {
+    match r.control {
+        .Toggle(on) => set(r.id, if on { "false" } else { "true" })
+        .Choice { at, options } => choose(c.config, r.id, (at + 1) % options.len())
+        .Swatches { at, items } => set(r.id, items[if at + 1 < items.len() { at + 1 } else { 0 }].id)
+        .Keys(_) => {
+            // The other key rows only tell; they can't be changed.
+            if r.id != SHORTCUT {
+                return .None
+            }
+            c.editing = r.id.clone()
+            .Refresh
+        }
+        .Field(_) => {
+            c.editing = r.id.clone()
+            .Refresh
+        }
+        .Button(_) => match r.id {
+            "open" => .OpenUri(c.file.clone())
+            "reload" => .Reload
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn choose(c: cae.Config, key: str, at: u64) -> cae.Effect {
+    let now = match key {
+        x if x == HOME_AFTER => c.home_after_s
+        x if x == CLIP_DAYS => c.clip_days
+        _ => c.text_percent
+    }
+    let all = values(key, now)
+    set(key, "${all[at]}")
+}
+
+/// The left and right arrow keys: off and on, or the choice beside this one, stopping at the ends.
+priv fn step(c: cae.Config, r: cae.Row, up: bool) -> cae.Effect {
+    match r.control {
+        .Toggle(on) => if on == up { .None } else { set(r.id, if up { "true" } else { "false" }) }
+        .Choice { at, options } => match beside(at, options.len(), up) {
+            .Some(to) => choose(c, r.id, to)
+            .None => .None
+        }
+        .Swatches { at, items } => match beside(at, items.len(), up) {
+            .Some(to) => set(r.id, items[to].id)
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn beside(at: u64, n: u64, up: bool) -> Option<u64> {
+    if up && at + 1 < n {
+        .Some(at + 1)
+    } else if !up && at > 0 {
+        .Some(at - 1)
+    } else {
+        .None
+    }
+}
+
+/// Typing or key capture is done.
+priv fn finish(mut c: Settings, r: cae.Row, text: str) -> cae.Effect {
+    let new = text.trim()
+    let same = match r.control {
+        .Field(old) | .Keys(old) => old == new
+        _ => true
+    }
+    if same {
+        return .Refresh
+    }
+    if !r.id.starts_with("alias:") {
+        return set(r.id, new)
+    }
+    let found = false
+    let aliases: Vec<cae.Alias> = []
+    for a in c.config.aliases {
+        if found || alias_id(a) != r.id {
+            if a.name.lower() == new.lower() {
+                c.editing = r.id.clone()
+                return .Say("$new is already the alias of ${title(c, a.item)}")
+            }
+            aliases.push(a.clone())
+            continue
+        }
+        found = true
+        if !new.is_empty() {
+            aliases.push(cae.Alias { item: a.item.clone(), name: new.clone() })
+        }
+    }
+    set("search.aliases", cae.config.print_aliases(aliases))
+}

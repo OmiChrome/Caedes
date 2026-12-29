@@ -1,0 +1,362 @@
+/// The colours of a theme file, how one that is missing follows from the others, and arithmetic on opaque
+/// `0xAARRGGBB` values. After src/server/src/theme/theme-parser.cpp, theme-file.cpp and contrast-helper.hpp
+/// by the Vicinae contributors, GPL-3.0; `scaled` works as QColor's `lighter`.
+namespace cae.theme
+
+priv const WHITE: u32 = 0xffffffff
+priv const BLACK: u32 = 0xff000000
+
+/// `RGB`, `RRGGBB` or `AARRGGBB`, with or without `#`, or one of three names.
+priv fn read_color(s: str) -> Option<u32> {
+    match s {
+        "white" => return .Some(WHITE)
+        "black" => return .Some(BLACK)
+        "transparent" => return .Some(0)
+        _ => {}
+    }
+    let hex = if s.starts_with("#") { s[1..s.len()].clone() } else { s.clone() }
+    let bytes: [u8] = hex
+    let v: u32 = 0
+    if bytes.len() != 3 && bytes.len() != 6 && bytes.len() != 8 {
+        return .None
+    }
+    for b in bytes {
+        let .Some(d) = std.enc.hex_nibble(b) else { return .None }
+        v = if bytes.len() == 3 { (v << 8) | (d.to_u32() * 17) } else { (v << 4) | d.to_u32() }
+    }
+    .Some(if bytes.len() == 8 { v } else { v | BLACK })
+}
+
+priv enum Paint {
+    Plain(u32)
+    /// Another key of the same theme, perhaps changed. `opacity` is in permille, over the
+    /// background; `light` multiplies the brightness.
+    Same { key: str, opacity: u32, light: f64 }
+}
+
+priv struct Palette {
+    priv name: str
+    priv dark: bool
+    /// The id of the theme that has what is missing here; may be empty.
+    priv inherits: str
+    priv paints: Vec<(str, Paint)>
+}
+
+/// Most colours read from one file; the format knows about 80.
+priv const MAX_PAINTS: u64 = 200
+/// Most steps to find one colour. Only a circle needs more.
+priv const MAX_STEPS: u64 = 400
+
+/// The keys that `color` finds a value for when no file has them.
+priv const DERIVED: [str; 18] = [
+    "core.background", "core.foreground", "core.secondary_background", "core.border", "core.accent", "accents.red"
+    "accents.blue", "text.default", "text.muted", "text.danger", "list.item.selection.background"
+    "list.item.selection.foreground", "list.item.selection.secondary_foreground", "main_window.border"
+    "main_window.footer.background", "grid.item.background", "input.background", "input.border"
+]
+
+priv fn read_palette(id: str, text: str) -> Palette fails { cae.Failed } {
+    let doc = try { cae.toml.parse(text)? } catch {
+        e => fail cae.Failed { what: "The theme $id can't be used: line ${e.line}: ${e.why}." }
+    }
+    let p = Palette { name: id.clone(), dark: true, inherits: "", paints: [] }
+    let colors = doc.headers.any({ h => h.name == "colors" || h.name.starts_with("colors.") })
+    for e in doc.entries {
+        let group: view str = doc.headers[e.under].name
+        let name = if group.is_empty() { e.key.clone() } else { "$group.${e.key}" }
+        if name.starts_with("colors.") {
+            collect(e.value, name[7..name.len()].clone(), mut p.paints)
+        } else if e.value is .Text(s) {
+            match name {
+                "meta.name" if !clean(s).is_empty() => {
+                    let whole = clean(s)
+                    p.name = whole[0..whole.floor_char_boundary(std.num.min(whole.len(), MAX_NAME))].clone()
+                }
+                "meta.variant" => p.dark = s != "light"
+                "meta.inherits" => p.inherits = s.clone()
+                _ => {}
+            }
+        }
+    }
+    if !colors && p.paints.is_empty() {
+        fail cae.Failed { what: "The theme $id can't be used: it has no colours." }
+    }
+    p
+}
+
+/// One of our own themes, as a parent for a theme file.
+priv fn as_palette(t: cae.Theme) -> Palette {
+    let c = t.colors
+    let paints: Vec<(str, Paint)> = []
+    for (key, value) in [
+        ("core.background", c.background)
+        ("core.foreground", c.text)
+        ("core.secondary_background", c.footer)
+        ("core.border", c.border)
+        ("core.accent", c.accent)
+        ("accents.red", c.danger)
+        ("accents.blue", c.accent)
+        ("text.muted", c.muted)
+        ("list.item.selection.background", c.selection)
+        ("list.item.selection.foreground", c.on_selection)
+        ("list.item.selection.secondary_foreground", c.on_selection_muted)
+        ("input.background", c.surface)
+        ("input.border", c.surface_border)
+        ("main_window.dim", c.dim)
+    ] {
+        paints.push((key.clone(), .Plain(value)))
+    }
+    Palette { name: t.name.clone(), dark: t.dark, inherits: "", paints }
+}
+
+/// Without control characters, which can't be drawn and could reach a terminal.
+priv fn clean(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() {
+        if c >= 32 && (c < 127 || c > 159) {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+/// Every colour in `v`, under its dotted name. One that can't be read counts as missing.
+priv fn collect(v: cae.toml.Value, at: str, mut out: Vec<(str, Paint)>) {
+    let .Table(fields) = v else {
+        if v is .Text(s) && out.len() < MAX_PAINTS && named(s) is .Some(p) {
+            out.push((at.clone(), p))
+        }
+        return
+    }
+    for (key, value) in fields {
+        if key == "name" && value is .Text(s) {
+            if out.len() < MAX_PAINTS && named(s) is .Some(p) {
+                out.push((at.clone(), changed(fields, p)))
+            }
+            return
+        }
+    }
+    for (key, value) in fields {
+        collect(value, "$at.$key", mut out)
+    }
+}
+
+priv fn named(s: str) -> Option<Paint> {
+    if s.starts_with("colors.") {
+        return .Some(.Same { key: s[7..s.len()].clone(), opacity: 1000, light: 1.0 })
+    }
+    if read_color(s) is .Some(c) { .Some(.Plain(c)) } else { .None }
+}
+
+/// `{ name = "...", opacity = 0.5, lighter = 20, darker = 20 }`. On a plain colour the two last are
+/// percent of the brightness (120), on a reference they are what is added to it (20).
+priv fn changed(fields: Vec<(str, cae.toml.Value)>, p: Paint) -> Paint {
+    let opacity: Option<u32> = .None
+    let light: f64 = 1.0
+    let plus: i64 = if p is .Same { .. } { 100 } else { 0 }
+    for (key, value) in fields {
+        match value {
+            .Real(f) if key == "opacity" => opacity = .Some((std.f64.clamp(f, 0.0, 1.0) * 1000.0).to_u32())
+            .Whole(n) if key == "opacity" => opacity = .Some(std.num.clamp(n, 0, 1).to_u32() * 1000)
+            .Whole(n) if key == "darker" => light = light / percent(n, plus)
+            .Whole(n) if key == "lighter" => light = light * percent(n, plus)
+            _ => {}
+        }
+    }
+    match p {
+        .Plain(c) => {
+            let bare = scaled(c, light)
+            if opacity is .Some(o) { .Plain((bare & 0x00ffffff) | ((o * 255 + 500) / 1000) << 24) } else { .Plain(bare) }
+        }
+        .Same { key, .. } => .Same { key: key.clone(), opacity: opacity ?? 1000, light }
+    }
+}
+
+priv fn percent(n: i64, plus: i64) -> f64 {
+    let sum = std.num.clamp(n, -100, 10000) + plus
+    if sum <= 0 { 1.0 } else { sum.to_f64() / 100.0 }
+}
+
+/// Whether `key` leads to a colour. One that names a key which no theme in the family has counts as missing.
+priv fn known(mut left: u64, family: [Palette], key: str) -> bool {
+    if left == 0 || DERIVED.any({ d => d == key }) {
+        return true
+    }
+    left -= 1
+    for (name, paint) in family[0].paints {
+        if name == key {
+            match paint {
+                .Plain(_) => return true
+                .Same { key: other, .. } => if other != key && known(mut left, family, other) {
+                    return true
+                }
+            }
+        }
+    }
+    family.len > 1 && known(mut left, family[1..family.len], key)
+}
+
+priv fn look_up(family: [Palette], key: str) -> u32 fails { cae.Failed } {
+    let left = MAX_STEPS
+    color(mut left, family, key)?
+}
+
+/// The colour called `key`: from the first theme in `family`, from its other colours, or from the
+/// theme it inherits from, which comes next in `family`. `left` is how many more may be looked up.
+priv fn color(mut left: u64, family: [Palette], key: str) -> u32 fails { cae.Failed } {
+    if left == 0 {
+        fail cae.Failed { what: "The theme ${family[0].name} can't be used: its colours refer to each other in a circle." }
+    }
+    left -= 1
+    let parents = family[1..family.len]
+    for (name, paint) in family[0].paints {
+        if name != key {
+            continue
+        }
+        match paint {
+            .Plain(c) => return c
+            .Same { key: other, opacity, light } => {
+                // A colour that refers to itself means the parent's.
+                let source = if other == key { parents } else { family }
+                if source.len == 0 || !known(mut left, source, other) {
+                    break
+                }
+                let c = color(mut left, source, other)?
+                if opacity < 1000 {
+                    c = mix(c, color(mut left, family, "core.background")?, opacity)
+                }
+                return scaled(c, light)
+            }
+        }
+    }
+    let dark = family[0].dark
+    let ours = if dark { cae.Colors {} } else { light().colors }
+    match key {
+        "text.default" | "list.item.selection.foreground" => color(mut left, family, "core.foreground")?
+        "text.muted" => mix(color(mut left, family, "text.default")?, color(mut left, family, "core.background")?, 700)
+        "text.danger" => color(mut left, family, "accents.red")?
+        // The original gives this the full text colour; ours is quieter, as in our own theme.
+        "list.item.selection.secondary_foreground" => mix(
+            color(mut left, family, "list.item.selection.foreground")?
+            color(mut left, family, "list.item.selection.background")?
+            750
+        )
+        "main_window.border" => {
+            let c = color(mut left, family, "core.border")?
+            scaled(c, if dark { 1.1 } else { 1.0 / 1.1 })
+        }
+        "main_window.footer.background" | "grid.item.background" => color(mut left, family, "core.secondary_background")?
+        "main_window.dim" => if dark { 0x66000000 } else { 0x40000000 }
+        "input.background" => color(mut left, family, "grid.item.background")?
+        "input.border" => color(mut left, family, "core.border")?
+        _ => {
+            if parents.len > 0 {
+                return color(mut left, parents, key)?
+            }
+            match key {
+                "core.background" => ours.background
+                "core.foreground" => readable(ours.text, [(color(mut left, family, "core.background")?, 7.0)])
+                "core.accent" => color(mut left, family, "accents.blue")?
+                "core.secondary_background" => faint(mut left, family, 60)?
+                "core.border" => faint(mut left, family, 200)?
+                // The original falls back to the footer's colour, which can hardly be seen.
+                "list.item.selection.background" => mix(color(mut left, family, "core.accent")?, color(mut left, family, "core.background")?, 400)
+                "accents.red" => ours.danger
+                "accents.blue" => ours.accent
+                _ => color(mut left, family, "core.foreground")?
+            }
+        }
+    }
+}
+
+/// The background with a little of the text colour in it.
+priv fn faint(mut left: u64, family: [Palette], permille: u32) -> u32 fails { cae.Failed } {
+    mix(color(mut left, family, "core.foreground")?, color(mut left, family, "core.background")?, permille)
+}
+
+/// Lay a colour that may be see-through over an opaque one.
+priv fn over(top: u32, under: u32) -> u32 {
+    cae.blend(top, under, ((top >> 24) * 1000 + 127) / 255) | BLACK
+}
+
+priv fn mix(a: u32, b: u32, permille: u32) -> u32 {
+    cae.blend(a, b, permille) | BLACK
+}
+
+priv fn channel(c: u32, shift: u32) -> f64 {
+    ((c >> shift) & 255).to_f64() / 255.0
+}
+
+priv fn luminance(c: u32) -> f64 {
+    let sum: f64 = 0.0
+    for (shift, part) in [(16u32, 0.2126f64), (8u32, 0.7152f64), (0u32, 0.0722f64)] {
+        let v = channel(c, shift)
+        sum += part * (if v <= 0.03928 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) })
+    }
+    sum
+}
+
+/// How well two colours can be told apart, from 1 to 21 (WCAG 2).
+pub fn contrast(a: u32, b: u32) -> f64 {
+    let (x, y) = (luminance(a), luminance(b))
+    (std.f64.max(x, y) + 0.05) / (std.f64.min(x, y) + 0.05)
+}
+
+/// `c`, or the nearest tint or shade of it that reaches this contrast with each background.
+/// If none does, the one whose worst contrast is best.
+priv fn readable(c: u32, backs: [(u32, f64)]) -> u32 {
+    let (best, best_share) = (c, 0.0f64)
+    for step in 0..=20 {
+        for end in [WHITE, BLACK] {
+            let tried = mix(end, c, step.to_u32() * 50)
+            let share: f64 = 1.0
+            for (back, least) in backs {
+                share = std.f64.min(share, contrast(tried, back) / least)
+            }
+            if share >= 1.0 {
+                return tried
+            }
+            if share > best_share {
+                best = tried
+                best_share = share
+            }
+        }
+    }
+    best
+}
+
+/// `back`, moved towards `safe` until `ink` can be read on it.
+priv fn calm(back: u32, safe: u32, ink: u32) -> u32 {
+    for step in 0..20 {
+        let tried = mix(safe, back, step.to_u32() * 50)
+        if contrast(tried, ink) >= TEXT {
+            return tried
+        }
+    }
+    safe
+}
+
+/// Brightness times `by`; what does not fit takes colour out instead, as QColor does.
+priv fn scaled(c: u32, by: f64) -> u32 {
+    let (r, g, b) = (channel(c, 16), channel(c, 8), channel(c, 0))
+    let high = std.f64.max(r, std.f64.max(g, b))
+    let low = std.f64.min(r, std.f64.min(g, b))
+    if high <= 0.0 {
+        return c
+    }
+    let value = high * by
+    let full = (high - low) / high
+    let keep: f64 = 1.0
+    if value > 1.0 && full > 0.0 {
+        keep = std.f64.max(full - (value - 1.0), 0.0) / full
+        value = 1.0
+    } else if value > 1.0 {
+        value = 1.0
+    }
+    let out = c & BLACK
+    for (v, shift) in [(r, 16u32), (g, 8u32), (b, 0u32)] {
+        let part = value * (1.0 - keep * (high - v) / high)
+        out |= (part * 255.0 + 0.5).to_u32() << shift
+    }
+    out
+}

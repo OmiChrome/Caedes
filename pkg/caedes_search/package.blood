@@ -1,0 +1,5 @@
+/// Root search: which entries to show for a query, and in what order. Pure Blood, no host access.
+Package {
+    name: "caedes_search"
+    deps: [Dep { name: "caedes_core" }]
+}

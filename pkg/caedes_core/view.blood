@@ -1,0 +1,186 @@
+/// What a screen shows, as plain data. Commands build a `View`; `cae.render` draws it.
+/// A view holds only what can be on screen or scrolled to soon, never a whole data set.
+namespace cae
+
+/// Most items one view may hold. A command with more shows the best ones and pages the rest.
+pub const MAX_ITEMS: u64 = 400
+
+/// A picture beside a title.
+@derive(Eq)
+pub enum Icon {
+    None
+    /// One of our own line icons, by name: see `cae.glyph_path`.
+    Line(str)
+    /// An application or theme icon by its name or absolute path, drawn from the icon cache.
+    Theme(str)
+    /// An emoji or other text drawn large.
+    Text(str)
+}
+
+/// The calculator's wide card: a question on the left, its answer on the right.
+@derive(Eq)
+pub struct Hero {
+    pub from: str
+    pub from_note: str
+    pub to: str
+    pub to_note: str
+}
+
+/// One row or grid cell. `id` is stable between refreshes, so the selection can follow it.
+@derive(Eq)
+pub struct Item {
+    pub id: str
+    pub title: str
+    pub subtitle: str = ""
+    pub icon: Icon = .None
+    /// Quiet text at the right edge, such as `Application`.
+    pub kind: str = ""
+    /// The alias key cap, empty for none.
+    pub alias: str = ""
+    /// Bit `i` set: byte `i` of `title` matched the search and is highlighted.
+    pub marks: u64 = 0
+    pub hero: Option<Hero> = .None
+}
+
+@derive(Eq)
+pub struct Section {
+    pub title: str
+    /// Quiet text at the right end of the heading, such as totals.
+    pub note: str = ""
+    pub items: Vec<Item>
+}
+
+/// The right-hand pane beside a list.
+@derive(Eq)
+pub struct Detail {
+    /// Text to preview, already cut to what can be shown.
+    pub text: str = ""
+    /// A picture to preview, as an absolute path of a prepared pixel file.
+    pub image: str = ""
+    /// One quiet line of facts: source, type, time.
+    pub facts: Vec<str> = []
+}
+
+/// A theme shown as a small sample card.
+@derive(Eq)
+pub struct Swatch {
+    pub id: str
+    pub name: str
+    pub background: u32
+    pub selection: u32
+    pub text: u32
+}
+
+/// What the right side of a form row holds.
+@derive(Eq)
+pub enum Control {
+    None
+    Toggle(bool)
+    /// The chosen value's position in `options`.
+    Choice { at: u64, options: Vec<str> }
+    /// A shortcut such as `Meta+Space`; empty shows `Not set`.
+    Keys(str)
+    /// Editable text. The row being edited is `Form.editing`.
+    Field(str)
+    Button(str)
+    Swatches { at: u64, items: Vec<Swatch> }
+}
+
+@derive(Eq)
+pub struct Row {
+    pub id: str
+    pub title: str
+    pub hint: str = ""
+    pub control: Control = .None
+}
+
+@derive(Eq)
+pub struct Tab {
+    pub id: str
+    pub title: str
+    pub icon: Icon
+}
+
+@derive(Eq)
+pub struct About {
+    pub name: str
+    pub tagline: str
+    pub lines: Vec<str>
+    /// Buttons: each `Row` uses `id` and `title`.
+    pub buttons: Vec<Row>
+    pub credit: str
+}
+
+/// Settings and editors: tabs at the left, rows at the right.
+@derive(Eq)
+pub struct Form {
+    pub heading: str
+    pub tabs: Vec<Tab>
+    pub tab: u64 = 0
+    pub rows: Vec<Row>
+    pub about: Option<About> = .None
+    /// The id of the row that receives typing, or empty.
+    pub editing: str = ""
+}
+
+@derive(Eq)
+pub struct View {
+    /// Shown at the left of the footer: the screen's name or a count such as `5 results`.
+    pub status: str
+    pub placeholder: str = ""
+    /// True on every screen but Home: shows the back button.
+    pub back: bool = true
+    /// Filter chips at the right of the search field. Tab cycles them.
+    pub chips: Vec<str> = []
+    pub chip: u64 = 0
+    /// The rows of a list or cells of a grid, by section.
+    pub sections: Vec<Section> = []
+    /// Cells in each grid row; 0 draws a list.
+    pub columns: u64 = 0
+    /// A second pane at the right of the list.
+    pub detail: Option<Detail> = .None
+    /// Settings and editors: replaces the list, the search field and the footer.
+    pub form: Option<Form> = .None
+    /// One quiet line above the footer.
+    pub note: str = ""
+}
+
+/// Items in every section together, or a form's rows, or the buttons of its About page.
+pub fn View.count(v: View) -> u64 {
+    if v.form is .Some(f) {
+        return if f.about is .Some(a) { a.buttons.len() } else { f.rows.len() }
+    }
+    let n: u64 = 0
+    for s in v.sections {
+        n += s.items.len()
+    }
+    n
+}
+
+/// The `at`-th item counted across sections, or `.None` past the end.
+pub fn View.item(v: View, at: u64) -> Option<view Item> {
+    let left = at
+    for i in 0..v.sections.len() {
+        let n = v.sections[i].items.len()
+        if left < n { return v.sections[i].items.get_view(left) }
+        left -= n
+    }
+    .None
+}
+
+/// The id of whatever `count` counts, or empty past the end.
+pub fn View.id(v: View, at: u64) -> str {
+    if at >= v.count() { return "" }
+    if v.form is .Some(f) {
+        return if f.about is .Some(a) { a.buttons[at].id.clone() } else { f.rows[at].id.clone() }
+    }
+    if v.item(at) is .Some(it) { it.id.clone() } else { "" }
+}
+
+/// Where the one with this id sits, or `.None`.
+pub fn View.index_of(v: View, id: str) -> Option<u64> {
+    for i in 0..v.count() {
+        if v.id(i) == id { return .Some(i) }
+    }
+    .None
+}

@@ -1,0 +1,97 @@
+/// The draw list: what `cae.render` produces and the rasteriser consumes. Coordinates are real
+/// pixels. Text and icon paths live in one byte buffer, so a frame is two allocations.
+namespace cae
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+}
+
+pub fn Rect.contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h
+}
+
+/// Keep these numbers equal to `OP_*` in `pkg/caedes_render/raster.c`.
+pub const OP_FILL: u32 = 1
+pub const OP_STROKE: u32 = 2
+pub const OP_TEXT: u32 = 3
+pub const OP_PATH: u32 = 4
+pub const OP_IMAGE: u32 = 5
+pub const OP_CLIP: u32 = 6
+
+/// One drawing step. `a` and `b` depend on `kind`:
+/// - fill: `a` corner radius, `b` size of the cut top-right corner
+/// - stroke: `a` radius, `b` line width in 1/64 px
+/// - text: `x` left edge, `y` baseline, `w` most width before `...` (0: no limit), `a` size in
+///   1/64 px, `b` face (0 regular, 1 medium, 2 bold); `mask` letters use `color2`
+/// - path: a 24-unit line icon scaled to `w`, `b` line width in 1/64 px (0: filled)
+/// - image: pixels at byte `from` of picture file `a`, `w` by `h`, premultiplied
+/// - clip: later steps stay inside this rectangle; a zero `w` lifts it
+@repr(C) @derive(Copy, Eq)
+pub struct Op {
+    pub kind: u32
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+    pub a: i32 = 0
+    pub b: i32 = 0
+    pub color: u32 = 0
+    pub color2: u32 = 0
+    pub len: u32 = 0
+    pub from: u64 = 0
+    pub mask: u64 = 0
+}
+
+/// Something the pointer can hit.
+@derive(Copy, Eq)
+pub enum Target {
+    /// Item `at` counted across sections.
+    Item { at: u64 }
+    Action { at: u64 }
+    Chip { at: u64 }
+    Tab { at: u64 }
+    /// Form row, and which part of it for a choice or swatch.
+    Row { at: u64, part: u64 }
+    Back
+    Primary
+    ActionsButton
+    Ok
+    Cancel
+    /// Inside the panel, on nothing.
+    Panel
+}
+
+@derive(Copy, Eq)
+pub struct Hit {
+    pub rect: Rect
+    pub target: Target
+}
+
+pub struct Frame {
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub ops: Vec<Op> = []
+    pub text: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Later entries lie on top.
+    pub hits: Vec<Hit> = []
+}
+
+pub fn Frame.clear(mut f: Frame) {
+    f.ops.clear()
+    f.text.clear()
+    f.hits.clear()
+}
+
+/// What lies under the pointer.
+pub fn Frame.hit(f: Frame, x: i32, y: i32) -> Option<Target> {
+    let i = f.hits.len()
+    while i > 0 {
+        i -= 1
+        if f.hits[i].rect.contains(x, y) { return .Some(f.hits[i].target) }
+    }
+    .None
+}

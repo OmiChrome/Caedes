@@ -1,0 +1,83 @@
+namespace cae.calc
+
+/// The cases that came out wrong, so that one failure shows them all.
+priv fn misses(cases: [(str, str)]) -> str {
+    let out = ""
+    for (q, want) in cases {
+        let got = if answer(q) is .Some(h) { h.to } else { "" }
+        if got != want {
+            out.push("$q gave $got; ")
+        }
+        assert (got == "") == (plain(q) == "")
+    }
+    out
+}
+
+test "cards" {
+    assert answer("12 ft in cm") == .Some(cae.Hero { from: "12 ft in cm", from_note: "Feet to centimetres", to: "365.76 cm", to_note: "Centimetres" })
+    assert plain("12 ft in cm") == "365.76"
+    assert answer("  2 *  (3 + 1000000 ") == .Some(cae.Hero { from: "2 * (3 + 1000000)", from_note: "Question", to: "2,000,006", to_note: "Answer" })
+    assert plain("2*(3+1000000") == "2000006"
+    // The end of what is still being typed is left out.
+    assert answer("1 + 2 *") is .Some(h) && h.from == "1 + 2" && h.to == "3"
+    assert answer("1+1=") is .Some(h) && h.from == "1+1" && h.to == "2"
+}
+
+test "sums, percentages and numbers" {
+    assert misses([
+        ("0.1 + 0.2", "0.3"), ("0.1 + 0.2 - 0.3", "0"), ("1/3", "0.333333333333"), ("2^10", "1,024"), ("2^3^2", "512"), ("-2^2", "-4"), ("2^-1", "0.5")
+        ("10% of 50", "5"), ("200 + 10%", "220"), ("200 - 10%", "180"), ("50 * 10%", "5"), ("17 % 5", "2"), ("17 mod 5", "2"), ("-7 mod 3", "2")
+        ("5!", "120"), ("-3!", "-6"), ("2 ^ 3!", "64"), ("2pi", "6.28318530718"), ("sqrt(16) + 1", "5"), ("sin(pi)", "0"), ("sin(30°)", "0.5"), ("LOG(1000)", "3"), ("round(2.5)", "3")
+        ("5 × 3", "15"), ("10 ÷ 4", "2.5"), ("7 − 2", "5"), ("2 x 3", "6"), ("1.5e3 * 2", "3,000"), ("(1+2)*3", "9"), ("3000000000000001 - 3000000000000000", "1")
+        // No digit is shown that is not known.
+        ("9007199254740993 + 0", "9.00719925474e+15"), ("10^40", "1e+40"), ("1/8000000", "1.25e-07"), ("9007199254740991 + 0", "9,007,199,254,740,991")
+        ("1,500 + 1", "1,501"), ("1,234.5 * 2", "2,469"), ("1 000 000 * 2", "2,000,000"), ("1 000,50 * 2", "2,001"), ("19,99 * 3", "59.97"), ("0,125 * 8", "1")
+        ("=1,23,4", ""), ("=1,234,56", ""), ("=1.5,5", ""), ("=1,", ""), ("=1,500 2", ""), ("=1.2.3", ""), ("=5", "5"), ("=firefox", "")
+        ("1/0", ""), ("5 % 0", ""), ("sqrt(-1)", ""), ("171!", ""), ("2^2000", "")
+    ]) == ""
+}
+
+test "units" {
+    assert misses([
+        ("5 ft 3 in to cm", "160.02 cm"), ("5'10\" to cm", "177.8 cm"), ("12 in in cm", "30.48 cm"), ("5 km to miles", "3.10685596119 mi"), ("300 K to C", "26.85 °C")
+        ("37,5 c to f", "99.5 °F"), ("-40 f to c", "-40 °C"), ("100 km/h to mph", "62.1371192237 mph"), ("1 GiB to MB", "1,073.741824 MB"), ("100 Mb to MB", "12.5 MB"), ("100 mb to MB", "100 MB")
+        ("100 mbps to MB/s", "12.5 MB/s"), ("8 fl oz to ml", "236.5882365 mL"), ("1/2 cup to ml", "118.29411825 mL"), ("1000 sq ft to m2", "92.90304 m²"), ("2 cubic metres to l", "2,000 L")
+        ("3 square miles to acres", "1,920 ac"), ("1.5 h to min", "90 min"), ("1 h 30 min to min", "90 min"), ("180 deg to rad", "3.14159265359 rad"), ("1 kWh to kJ", "3,600 kJ"), ("2 bar to psi", "29.007547546 psi")
+        ("5 km + 300 m", "5.3 km"), ("5 km * 2", "10 km"), ("10 km / 500 m", "20"), ("8 h * 3 to days", "1 d"), ("100 km + 10%", "110 km")
+        ("5 km to kg", ""), ("5 km + 3 kg", ""), ("5 km + 3", ""), ("20 c * 2 m", ""), ("5 to m", ""), ("5 km to", "")
+    ]) == ""
+}
+
+test "names, numbers of other kinds and unfinished input are not calculations" {
+    let wrong = ""
+    for q in [
+        "", " ", "=", "firefox", "text editor", "now", "in", "to", "pi", "e", "5", "-5", "5%", "5 km", "km", "km/h", "m", "m*m", "kg", "min", "day", "s", "7 days", "100 km/h"
+        "F-16", "c-3", "7-zip", "7zip", "mp3", "h264", "3d", "2 fast", "b&b", "a/b", "c++", "g++", "i3-wm", "e-mail", "x-plane", "half-life 2", "2x3", "1920x1080", "E5-2670"
+        "2024-01-18", "2024-1-18", "18-01-2026", "2024/01/18", "2023-24", "2024-01", "1.2.3", "192.168.1.1", "march 2026", "2 +", "12 ft in", "sqrt(", "(", "()", "+", "*", "!", "%", "0x"
+        "2 (5)", "notes (2)", "photo 3", "day to day", "pi 4", "5e", "100 usd to eur", "1080p", "10 to 5", "1 of 2", "12:30", "5pm", "9 to 5", "24 hours in a day", "café", "日本", "１+１", "\u{0}", "'", "\""
+        "+1 (555) 123-4567", "555-123-4567", "(555) 123-4567", "1-800-555-0199", "+1-555-123-4567", "020-7946-0958", "(020) 7946-0958", "+44 (0)20 7946 0958"
+    ] {
+        if answer(q) != .None || plain(q) != "" {
+            wrong.push("$q: ${plain(q)}; ")
+        }
+    }
+    assert wrong == ""
+    assert misses([("10-12", "-2"), ("500-1000", "-500"), ("555 - 123 - 4567", "-4,135"), ("=555-123-4567", "-4,135")]) == ""
+}
+
+test "strange input is refused or answered, never fatal" (seed: u64) {
+    let words = [
+        "(", ")", "+", "-", "*", "/", "%", "^", "!", "=", ",", ".", "'", "\"", " ", "1", "9", "99999999999999999999", "1e308", "1e", "1e-400", "m", "km", "in", "to", "as", "of", "ft", "x", "mod"
+        "pi", "sqrt(", "tan(", "round(", "²", "m²", "°", "é", "日", "\u{a0}", "\u{0}", "\n", "K", "İ"
+    ]
+    let rng = std.rand.seeded(seed)
+    for _ in 0..1000 {
+        let q = if rng.below(2) == 0 { "=" } else { "" }
+        for _ in 0..rng.below(30) {
+            q.push(words[rng.below(words.len())])
+        }
+        assert (answer(q) is .Some(_)) == (plain(q) != "")
+    }
+    let part = words[rng.below(words.len())]
+    let _ = answer(std.text.repeat(part, 256 / part.len()))
+}

@@ -1,0 +1,421 @@
+/// The pages of KDE's System Settings, for root search. The idea is that of
+/// src/server/src/root-search/kde-settings by the Vicinae contributors, GPL-3.0, which takes every
+/// `kcm_*.desktop` file. Those hold no search words and also name pages for phones, so this reads the
+/// metadata of each page's plugin too: as bytes, never as code.
+namespace cae.apps
+
+/// One page of System Settings.
+pub struct Page {
+    pub title: str
+    pub icon: str = ""
+    /// More words that find it, separated by spaces: in the user's language, then in English.
+    pub keywords: str = ""
+    /// The argument for `systemsettings`.
+    pub name: str
+}
+
+/// Bytes that all pages together may keep in memory, the structs and the allocator's share included.
+/// The 66 of a full Plasma take 22 KB in English and at most 44 KB in its 60 other languages. What does not fit loses its keywords, then is left out.
+priv const MAX_PAGES: u64 = 60 * 1024
+/// Longest title, and longest keywords in each of the two languages, in bytes.
+priv const MAX_TITLE: u64 = 120
+priv const MAX_WORDS: u64 = 800
+priv const MAX_ENGLISH: u64 = 500
+/// Most files looked at in one folder, and how much is read of one plugin. The metadata of real ones has 14 to 40 KB.
+priv const MAX_PAGE_FILES: u64 = 400
+priv const MAX_NOTE: u64 = 128 * 1024
+/// The page System Settings starts with.
+priv const START_PAGE: str = "kcm_landingpage"
+
+/// Every page that System Settings can show on this kind of computer, sorted by name.
+pub fn pages() -> Vec<Page> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Page> = []
+    if !(find_program("systemsettings") is .Found(_)) {
+        return out
+    }
+    let langs = languages()
+    // Pages with a desktop file. `known` also has those that are not to be shown.
+    let known: Vec<str> = []
+    for dir in roots() {
+        for file in files_of(dir, ".desktop") {
+            if known.contains(file) {
+                continue
+            }
+            known.push(file.clone())
+            let text = std.sys.Fs.read_regular_bounded(std.path.join(dir, "$file.desktop"), MAX_FILE) ?? continue
+            if parse_page(text, langs) is .Some(p) && !out.find_index({ q => q.name == p.name }).is_some() {
+                out.push(p.clone())
+            }
+        }
+    }
+    // Their plugins, and those of pages without a desktop file.
+    let note = std.bytes.Bytes.new()
+    let read: Vec<str> = []
+    for root in plugin_dirs() {
+        for sub in ["systemsettings", "systemsettings_qwidgets"] {
+            let dir = std.path.join(root, "plasma/kcms/$sub")
+            for name in files_of(dir, ".so") {
+                if read.contains(name) {
+                    continue
+                }
+                read.push(name.clone())
+                let at = out.find_index({ p => p.name == name })
+                if at is .None && known.contains(name) {
+                    continue
+                }
+                let meta = read_plugin(std.path.join(dir, "$name.so"), langs, mut note) ?? continue
+                if at is .Some(i) {
+                    if meta.shown() {
+                        out[i].keywords = keywords(meta, out[i].keywords)
+                    } else {
+                        let _ = out.try_remove(i)
+                    }
+                } else if meta.shown() && meta.listed {
+                    if page_of(meta, name) is .Some(p) {
+                        out.push(p.clone())
+                    }
+                }
+            }
+        }
+        // A few pages belong to other programs too, and their plugins are one folder up.
+        let gone: Vec<str> = []
+        for p in mut out {
+            if !read.contains(p.name) && read_plugin(std.path.join(root, "plasma/kcms/${p.name}.so"), langs, mut note) is .Some(meta) {
+                read.push(p.name.clone())
+                p.keywords = keywords(meta, p.keywords)
+                if !meta.shown() {
+                    gone.push(p.name.clone())
+                }
+            }
+        }
+        out.retain({ p => !gone.contains(p.name) })
+    }
+    out.sort_by { (a: Page, b: Page) -> Ordering => a.name.cmp(b.name) }
+    fitted(out)
+}
+
+pub fn page_entry(p: Page) -> cae.Entry {
+    cae.Entry {
+        id: "page:${p.name}"
+        title: p.title.clone()
+        icon: if p.icon.is_empty() { .Line("gear") } else { .Theme(p.icon.clone()) }
+        kind: "Settings"
+        keywords: p.keywords.clone()
+    }
+}
+
+/// What fits into `MAX_PAGES`, in one piece: titles first, then the keywords of as many as go in.
+priv fn fitted(move all: Vec<Page>) -> Vec<Page> {
+    let left = MAX_PAGES
+    let out: Vec<Page> = Vec.with_capacity(all.len())
+    for p in all {
+        let size = 96 + on_heap(p.title) + on_heap(p.icon) + on_heap(p.name)
+        if size > left {
+            break
+        }
+        left -= size
+        out.push(Page { title: p.title.clone(), icon: p.icon.clone(), name: p.name.clone() })
+    }
+    for i in 0..out.len() {
+        let more = on_heap(all[i].keywords)
+        if more <= left {
+            left -= more
+            out[i].keywords = all[i].keywords.clone()
+        }
+    }
+    out
+}
+
+/// What a text takes besides its struct: nothing up to 23 bytes, else its bytes rounded up for the allocator.
+priv fn on_heap(s: str) -> u64 {
+    if s.len() < 24 { 0 } else { (s.len() + 24) / 16 * 16 }
+}
+
+/// The names, without `ending`, of the files `kcm_*` in a folder.
+priv fn files_of(dir: str, ending: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if out.len() < MAX_PAGE_FILES && e.kind != .Dir && e.name.ends_with(ending) {
+            let name = e.name[0..e.name.len() - ending.len()].clone()
+            if is_page_name(name) {
+                out.push(name)
+            }
+        }
+    }
+    out
+}
+
+/// `kcm_` and a few plain letters: it becomes an argument and part of a path.
+priv fn is_page_name(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !(b < 128 && (std.text.is_ascii_alnum(b) || b == '_' || b == '-' || b == '.')) {
+            return false
+        }
+    }
+    s.starts_with("kcm_") && s.len() <= 64
+}
+
+/// Where Qt looks for plugins: `$QT_PLUGIN_PATH`, then the places distributions use.
+priv fn plugin_dirs() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let own = (std.sys.Env.var("QT_PLUGIN_PATH") ?? "").split(":")
+    for d in [own, ["/usr/lib/qt6/plugins", "/usr/lib64/qt6/plugins"]] {
+        for dir in d {
+            if dir.starts_with("/") && !out.contains(dir) {
+                out.push(dir.clone())
+            }
+        }
+    }
+    out
+}
+
+/// A page's desktop file. `.None` if it opens anything but one page of System Settings, or is not to be
+/// shown. `NoDisplay` does not count: all of these have it.
+priv fn parse_page(text: [u8], langs: Vec<str>) -> Option<Page> {
+    let p = parse(text, "", "", langs, [])?
+    let title = row_text(p.app.name)
+    let argv = split_exec(p.app.exec, "", "", "")
+    if !p.shown || title.is_empty() || argv.len() != 2 || (std.path.file_name(argv[0]) ?? "") != "systemsettings" {
+        return .None
+    }
+    if !is_page_name(argv[1]) || argv[1] == START_PAGE || !on_wayland(p.platforms.replace(",", ";").split(";")) {
+        return .None
+    }
+    .Some(Page { title, icon: p.app.icon.clone(), keywords: p.app.keywords.clone(), name: argv[1].clone() })
+}
+
+priv fn on_wayland(platforms: Vec<str>) -> bool {
+    for p in platforms {
+        if p.trim().starts_with("wayland") {
+            return true
+        }
+    }
+    std.text.join(platforms, "").trim().is_empty()
+}
+
+/// One plain line of at most `MAX_TITLE` bytes.
+priv fn row_text(s: str) -> str {
+    let one = ""
+    for c in line(s).chars() {
+        // Characters that show nothing, or turn the writing direction for the rest of the row.
+        if !(c == 0xad || c == 0x61c || c == 0x200b || c == 0x200e || c == 0x200f || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x206f || c == 0xfeff) {
+            one.push_scalar(c)
+        }
+    }
+    one[0..one.floor_char_boundary(std.num.min(MAX_TITLE, one.len()))].trim()
+}
+
+// ---- the plugin ----
+
+/// What a plugin says about its page. Texts are raw: they are cut and cleaned when a page takes them.
+struct Meta {
+    name: Text = Text {}
+    own_name: Text = Text {}
+    icon: Text = Text {}
+    words: Text = Text {}
+    own_words: Text = Text {}
+    /// The kinds of computer and the platforms it is for. Empty for all.
+    forms: Vec<str> = []
+    platforms: Vec<str> = []
+    /// It has a place in System Settings' own menu.
+    listed: bool = false
+}
+
+priv fn page_of(m: Meta, name: str) -> Option<Page> {
+    let title = row_text(std.text.from_utf8_lossy(m.name.raw))
+    let plain = row_text(std.text.from_utf8_lossy(m.own_name.raw))
+    if title.is_empty() || name == START_PAGE {
+        return .None
+    }
+    .Some(Page {
+        icon: icon_name(std.text.from_utf8_lossy(m.icon.raw))
+        keywords: keywords(m, if plain == title { "" } else { plain })
+        title
+        name: name.clone()
+    })
+}
+
+/// The words of the user's language and the English ones, each once, after what is there already.
+priv fn keywords(m: Meta, already: str) -> str {
+    let out = already.clone()
+    let used: Vec<str> = []
+    if !already.is_empty() {
+        used = already.lower().split_whitespace()
+    }
+    add_words(mut out, mut used, m.words.raw, MAX_WORDS)
+    add_words(mut out, mut used, m.own_words.raw, MAX_ENGLISH)
+    out
+}
+
+priv fn add_words(mut out: str, mut used: Vec<str>, raw: [u8], most: u64) {
+    let left = most
+    // Search takes a query word by word, so a phrase needs none that another has: `bounce keys, slow keys`
+    // is kept as `bounce keys slow`.
+    for word in line_of_words(raw).split_whitespace() {
+        // One that does not fit may be followed by a shorter one, but not for ever.
+        if word.len() + 1 > left || used.len() > 400 {
+            continue
+        }
+        let low = word.lower()
+        if used.contains(low) {
+            continue
+        }
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(word)
+        left -= word.len() + 1
+        used.push(low)
+    }
+}
+
+/// At most 4 KB of plain text. Translators put soft hyphens into long words, which nobody types.
+priv fn line_of_words(raw: [u8]) -> str {
+    let out = ""
+    for c in std.text.from_utf8_lossy(raw[0..std.num.min(raw.len, 4096)]).chars() {
+        if c != 0xad && c != 0xfffd {
+            out.push_scalar(if c < 32 || c == 127 || c == ',' || c == ';' { 32u32 } else { c })
+        }
+    }
+    out
+}
+
+/// Reads the metadata out of a plugin, as bytes. Linkers put Qt's note into the first kilobyte of the file: its
+/// two lengths and a type, the name `qt-project!`, four bytes about versions, and a map in CBOR (RFC 8949).
+/// `.None` for what has none. `buffer` is there to be used again.
+priv fn read_plugin(path: str, langs: Vec<str>, mut buffer: std.bytes.Bytes) -> Option<Meta> needs { std.sys.Fs } {
+    // Does not hang on a pipe.
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    buffer.clear()
+    let _ = std.sys.Fs.read_at(fd, 0, MAX_NOTE, mut buffer) ?? return .None
+    let raw = buffer.view_of()
+    let name = b"qt-project!\0"
+    let at = std.bytes.find(raw, 0, raw.len, name)
+    if at < 12 || at == raw.len {
+        return .None
+    }
+    let from = at + name.len + 4
+    let end = at + name.len + std.bytes.load_u32_le(raw, at - 8).to_u64()
+    if from > end || end > raw.len { .None } else { read_meta(raw[from..end], langs) }
+}
+
+/// A map or an array that is being read.
+priv struct Level {
+    map: bool
+    /// Values still to come, keys included. One without a length ends with a break instead.
+    left: u64
+    seen: u64 = 0
+}
+
+/// Deeper nesting than this is refused. Real metadata has 5 levels.
+priv const MAX_LEVELS: u64 = 16
+priv const NO_LENGTH: u64 = 0xffffffffffffffff
+
+/// Reads the whole map and keeps what `Meta.tell` wants. `.None` if it is broken or cut short.
+priv fn read_meta(b: [u8], langs: Vec<str>) -> Option<Meta> {
+    let m = Meta {}
+    let levels: Vec<Level> = []
+    let key = b[0..0]
+    let at: u64 = 0
+    loop {
+        while levels.len() > 0 && levels[levels.len() - 1].left == 0 {
+            let _ = try levels.pop()
+        }
+        if at > 0 && levels.is_empty() {
+            return .Some(m)
+        }
+        if at >= b.len {
+            return .None
+        }
+        let (major, low) = (b[at] >> 5, (b[at] & 31).to_u64())
+        at += 1
+        if major == 7 && low == 31 {
+            let ended = levels.pop() ?? return .None
+            if ended.left < NO_LENGTH / 2 {
+                return .None
+            }
+            continue
+        }
+        // The number that every value starts with: itself, or how long it is.
+        let n = low
+        if low >= 24 && low < 28 {
+            let width = 1u64 << (low - 24)
+            if width > b.len - at {
+                return .None
+            }
+            n = 0
+            for byte in b[at..at + width] {
+                n = n << 8 | byte.to_u64()
+            }
+            at += width
+        } else if low >= 28 && (low != 31 || major < 4) {
+            return .None
+        }
+        // A tag only says how to take the value after it.
+        if major == 6 {
+            continue
+        }
+        let depth = levels.len()
+        let is_key = false
+        if depth > 0 {
+            let top = levels.pop() ?? return .None
+            top.left -= 1
+            top.seen += 1
+            is_key = top.map && top.seen % 2 == 1
+            levels.push(top)
+        }
+        if is_key {
+            key = b[0..0]
+        }
+        if major == 2 || major == 3 {
+            if n > b.len - at {
+                return .None
+            }
+            let text = b[at..at + n]
+            at += n
+            if is_key {
+                key = text
+            } else if major == 3 {
+                m.tell(key, text, depth, langs)
+            }
+        } else if major == 4 || major == 5 {
+            if depth == MAX_LEVELS {
+                return .None
+            }
+            // Every value takes a byte at least, so a length beyond the end is as good as the end.
+            let most = std.num.min(n, b.len)
+            levels.push(Level { map: major == 5, left: if low == 31 { NO_LENGTH } else if major == 5 { most * 2 } else { most } })
+        }
+    }
+}
+
+/// Takes one text of the metadata: `KPlugin` holds the name, the icon and the kinds of computer, one level
+/// below the rest. Deeper down stand the names of the authors.
+priv fn Meta.tell(mut m: Meta, key: [u8], value: [u8], depth: u64, langs: Vec<str>) {
+    // Most keys are translations into sixty other languages: tell them apart before copying anything.
+    let base = key[0..key.find_byte(0, key.len, '[')]
+    if base == b"FormFactors" {
+        m.forms.push(std.text.from_utf8_lossy(value))
+    } else if base == b"X-KDE-OnlyShowOnQtPlatforms" {
+        m.platforms.push(std.text.from_utf8_lossy(value))
+    } else if base == b"X-KDE-System-Settings-Parent-Category" {
+        m.listed = value.len > 0
+    } else if base == b"Icon" && depth == 3 {
+        m.icon.take(1, value)
+    } else if base == b"Name" && depth == 3 || base == b"X-KDE-Keywords" {
+        let (_, rank) = ranked(std.text.from_utf8_lossy(key), langs)
+        if base == b"Name" {
+            m.name.take(rank, value)
+        } else {
+            m.words.take(rank, value)
+        }
+        if rank == 1 {
+            if base == b"Name" { m.own_name.take(1, value) } else { m.own_words.take(1, value) }
+        }
+    }
+}
+
+fn Meta.shown(m: Meta) -> bool {
+    (m.forms.is_empty() || m.forms.contains("desktop")) && on_wayland(m.platforms)
+}

@@ -1,0 +1,53 @@
+namespace cae.clip
+
+test "the format is chosen in the reference's order" {
+    assert choose([]) is .None
+    assert choose(["application/x-made-up"]) is .None
+    assert choose(["TEXT", "text/plain", "text/plain;charset=utf-8"]) == .Some((.Text, "text/plain;charset=utf-8"))
+    assert choose(["UTF8_STRING"]) == .Some((.Text, "UTF8_STRING"))
+    assert choose(["text/plain", "text/uri-list"]) == .Some((.Files, "text/uri-list"))
+    // A spreadsheet offers its cells both ways.
+    assert choose(["image/png", "text/html", "text/plain"]) == .Some((.Text, "text/plain"))
+    assert choose(["text/html", "image/bmp", "image/webp", "image/png"]) == .Some((.Image, "image/png"))
+    assert choose(["application/x-qt-image"]) is .None
+    assert choose(["text/html"]) == .Some((.Text, "text/html"))
+    assert choose(["text/plain", "x-kde-passwordManagerHint"]) is .None
+}
+
+test "one web address is a link" {
+    for s in ["https://example.com/a?b=c#d", " http://example.com\n", "HTTPS://EXAMPLE.COM", "mailto:name@example.com"] {
+        assert is_link(s)
+    }
+    for s in ["", "https://", "example.com", "see https://example.com", "https://a b", "file:///tmp/x", "javascript:x", "https://a\nhttps://b"] {
+        assert !is_link(s)
+    }
+}
+
+priv fn listed(raw: str) -> str {
+    if file_list(raw) is .Some(b) { std.text.from_utf8_lossy(b) } else { "none" }
+}
+
+test "file lists hold files only" {
+    assert listed("# made up\r\nfile:///a\r\nfile:///b%20c\r\n") == "file:///a\r\nfile:///b%20c\r\n"
+    assert listed("copy\nfile:///a\nfile:///b") == "file:///a\r\nfile:///b\r\n"
+    assert listed("https://example.com\r\n") == "none"
+    assert listed("file:///a\ncopy") == "none"
+    assert listed("") == "none"
+    assert listed("\n\n") == "none"
+}
+
+test "web pages become text" {
+    // The reference's cases first.
+    assert html_text("<p>hello <b>world</b></p>") == "hello world"
+    assert html_text("<p><img src=\"x.png\">caption</p>") == "caption"
+    assert html_text("<img src=\"x.png\">") == ""
+    assert html_text("<b>402-5329634</b>") == "402-5329634"
+    assert html_text("<p>one</p><p>two<br>three</p>") == "one\ntwo\nthree"
+    assert html_text("a &amp; b &lt;c&gt; &#65;&#x42; &unknown; &") == "a & b <c> AB &unknown; &"
+    assert html_text("<style>p { x }</style><!-- no --><script>if (a < b) {}</SCRIPT>yes") == "yes"
+    assert html_text("<script>a</b></script") == "" && html_text("<style></") == ""
+    assert html_text("  much \n\t space  ") == "much space"
+    for s in ["<", "<!--", "<script", "<script>", "&", "&;", "&#;", "&#x;", "&#xd800;", "</", "<p"] {
+        let _ = html_text(s)
+    }
+}

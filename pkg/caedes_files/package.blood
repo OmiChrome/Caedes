@@ -1,0 +1,13 @@
+/// File search: a short-lived worker writes one index file, and each search reads through it.
+Package {
+    name: "caedes_files"
+    deps: [Dep { name: "caedes_core" }, Dep { name: "caedes_search" }]
+    test_caps: [.Fs, .Env]
+    ffi: Ffi {
+        symbols: ["cae_files_*"]
+        linux: Link {
+            c_sources: ["calm.c"]
+            c_flags: ["-std=gnu17", "-O2", "-Wall", "-Wextra"]
+        }
+    }
+}

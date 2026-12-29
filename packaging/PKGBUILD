@@ -1,0 +1,33 @@
+# Built by tools/package.sh, which makes the source archive from this repository.
+# Needs the newest Blood as `blood` on the PATH. `tools/setup.sh` installs it.
+pkgname=caedes
+pkgver=0.1.0
+pkgrel=1  # tools/package.sh puts the number of commits here
+pkgdesc="A small, fast launcher for KDE Plasma"
+arch=(x86_64)
+license=(GPL-3.0-only BSD-3-Clause HPND LGPL-2.1-or-later MIT Unicode-3.0)
+depends=(wayland libxkbcommon freetype2 harfbuzz fontconfig libpng systemd-libs hicolor-icon-theme)
+makedepends=(clang lld wayland-protocols wlr-protocols plasma-wayland-protocols)
+optdepends=('librsvg: SVG icons of applications'
+            'libjpeg-turbo: previews of copied JPEG pictures'
+            'libwebp: previews of copied WebP pictures'
+            'xdg-utils: open links and files')
+options=(!debug)
+install=caedes.install
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=(SKIP)
+
+build() {
+  cd "$pkgname-$pkgver"
+  tools/protocols.sh
+  BLOOD_CC=clang blood build cae.app.main --release --opt z --lto full -o caedes
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 caedes "$pkgdir/usr/bin/caedes"
+  install -Dm644 packaging/caedes.desktop "$pkgdir/usr/share/applications/caedes.desktop"
+  install -Dm644 packaging/caedes.service "$pkgdir/usr/lib/systemd/user/caedes.service"
+  install -Dm644 packaging/caedes.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/caedes.svg"
+  install -Dm644 NOTICE "$pkgdir/usr/share/licenses/caedes/NOTICE"
+}

@@ -1,0 +1,16 @@
+/// Layout and drawing: turns a `cae.View` into a draw list, and a draw list into pixels.
+/// `raster.c`, `path.c` and `text.c` hold no layout and no product logic.
+Package {
+    name: "caedes_render"
+    deps: [Dep { name: "caedes_core" }]
+    test_deps: [Dep { name: "caedes_fake", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["cae_raster", "cae_picture", "cae_font", "cae_measure", "cae_text_trim"]
+        linux: Link {
+            c_sources: ["raster.c", "path.c", "text.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=gnu17", "-O2", "-Wall", "-Wextra", "-I/usr/include/freetype2", "-I/usr/include/harfbuzz", "-I/usr/include/libpng16"]
+            libs: ["freetype", "harfbuzz", "fontconfig", "m"]
+        }
+    }
+}

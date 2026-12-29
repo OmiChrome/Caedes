@@ -1,0 +1,496 @@
+/// Reads desktop entries, by the freedesktop Desktop Entry specification 1.5.
+/// Behaviour and tests follow src/lib/xdgpp by the Vicinae contributors, GPL-3.0.
+namespace cae.apps
+
+pub struct App {
+    /// The desktop file id, such as `org.kde.dolphin.desktop`.
+    pub id: str
+    pub name: str
+    pub generic: str = ""
+    /// The command line as the file has it, with its field codes.
+    pub exec: str = ""
+    pub icon: str = ""
+    /// Separated by spaces. Holds the untranslated name too, if that differs.
+    pub keywords: str = ""
+    /// The folder to start in, or empty.
+    pub dir: str = ""
+    pub terminal: bool = false
+    /// A terminal itself: text is pasted there with Ctrl+Shift+V.
+    pub emulator: bool = false
+    /// The desktop file itself.
+    pub path: str = ""
+    pub actions: Vec<AppAction> = []
+}
+
+pub struct AppAction {
+    pub id: str
+    pub name: str
+    pub exec: str
+}
+
+/// Longest text kept for a name or description, and for a command line, in bytes. A file may be
+/// anything, and what is read here stays in memory all day.
+priv const MAX_TEXT: u64 = 512
+priv const MAX_EXEC: u64 = 8192
+priv const MAX_ACTIONS: u64 = 32
+/// Longest path: the kernel takes no longer ones.
+priv const MAX_PATH: u64 = 4096
+
+/// Steps through an ini-like file, key by key.
+pub struct Ini {
+    at: u64 = 0
+    group: str = ""
+}
+
+/// One `key=value`: where the key (with its `[locale]`) and the raw value stand in the file.
+@derive(Copy)
+pub struct Pair {
+    key: (u64, u64)
+    value: (u64, u64)
+}
+
+pub fn Pair.name(p: Pair, text: [u8]) -> str {
+    std.text.from_utf8_slice(text[p.key.0..p.key.1]) ?? ""
+}
+
+pub fn Pair.raw(p: Pair, text: [u8]) -> [u8] {
+    text[p.value.0..p.value.1]
+}
+
+/// The next key inside a group, whose name is then in `group`. Skips lines that are not `key=value`.
+pub fn Ini.next(mut r: Ini, text: [u8]) -> Option<Pair> {
+    while r.at < text.len {
+        let end = r.at
+        while end < text.len && text[end] != '\n' {
+            end += 1
+        }
+        let (a, b) = trimmed(text, r.at, end)
+        r.at = end + 1
+        if a == b || text[a] == '#' {
+            continue
+        }
+        if text[a] == '[' {
+            r.group = if text[b - 1] == ']' && b > a + 1 { std.text.from_utf8_slice(text[a + 1..b - 1]) ?? "" } else { "" }
+            continue
+        }
+        let eq = a
+        while eq < b && text[eq] != '=' {
+            eq += 1
+        }
+        if eq < b && !r.group.is_empty() {
+            return .Some(Pair { key: trimmed(text, a, eq), value: trimmed(text, eq + 1, b) })
+        }
+    }
+    .None
+}
+
+/// `from..to` without the white space at both ends.
+priv fn trimmed(s: [u8], from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    let b = to
+    while a < b && is_space(s[a]) {
+        a += 1
+    }
+    while b > a && is_space(s[b - 1]) {
+        b -= 1
+    }
+    (a, b)
+}
+
+/// As C's `isspace`.
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b >= 9 && b <= 13
+}
+
+/// Resolve `\s`, `\n`, `\t`, `\r` and `\\`. Other backslashes stay, as in KDE, because files in the
+/// wild write `\"` in command lines. Empty if the text is not UTF-8.
+pub fn unescape(raw: [u8]) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len {
+        let c = raw[i]
+        i += 1
+        if c != '\\' || i == raw.len {
+            out.push(c)
+            continue
+        }
+        let e = raw[i]
+        i += 1
+        match e {
+            's' => out.push(' ')
+            'n' => out.push('\n')
+            't' => out.push('\t')
+            'r' => out.push('\r')
+            '\\' => out.push('\\')
+            _ => {
+                out.push('\\')
+                out.push(e)
+            }
+        }
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// The parts of a list value. `\;` is a semicolon inside a part. Empty parts are dropped.
+pub fn unlist(raw: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let part: Vec<u8> = []
+    let i: u64 = 0
+    while i <= raw.len {
+        if i == raw.len || raw[i] == ';' {
+            let s = unescape(part)
+            if !s.is_empty() {
+                out.push(move s)
+            }
+            part.clear()
+        } else if raw[i] == '\\' && i + 1 < raw.len {
+            i += 1
+            if raw[i] != ';' {
+                part.push('\\')
+            }
+            part.push(raw[i])
+        } else {
+            part.push(raw[i])
+        }
+        i += 1
+    }
+    out
+}
+
+/// One line of at most `MAX_TEXT` bytes: names go on one row and into logs.
+priv fn line(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if out.len() + 4 > MAX_TEXT {
+            break
+        }
+        out.push_scalar(if c < 32 || c == 127 { 32u32 } else { c })
+    }
+    out.trim()
+}
+
+/// The text, or nothing if it is longer than `most`: a path or an id cut short would be another one.
+priv fn up_to(s: str, most: u64) -> str {
+    if s.len() <= most { s.clone() } else { "" }
+}
+
+/// Bytes the application keeps in memory, the structs included.
+priv fn size_of_app(a: App) -> u64 {
+    let n = 400 + a.id.len() + a.name.len() + a.generic.len() + a.exec.len() + a.icon.len() + a.keywords.len() + a.dir.len() + a.path.len()
+    for x in a.actions {
+        n += 100 + x.id.len() + x.name.len() + x.exec.len()
+    }
+    n
+}
+
+/// A value and how well its language fits: 0 for not set, 1 for the untranslated text.
+struct Text {
+    raw: Vec<u8> = []
+    rank: u64 = 0
+}
+
+fn Text.take(mut t: Text, rank: u64, raw: [u8]) {
+    // Old files hold other encodings: such a line counts as absent.
+    if rank >= t.rank && std.bytes.is_valid_utf8(raw) {
+        t.raw = raw.to_vec()
+        t.rank = rank
+    }
+}
+
+/// Split `Name[de_AT.UTF-8@euro]` into the key and how well its language fits: 1 for no language,
+/// more for one nearer the front of `langs`, 0 for a language the user does not read.
+priv fn ranked(key: str, langs: Vec<str>) -> (str, u64) {
+    let at = key.find("[") ?? return (key.clone(), 1)
+    let name = key[0..at].trim()
+    if !key.ends_with("]") {
+        return (name, 0)
+    }
+    let tag = plain_locale(key[at + 1..key.len() - 1])
+    let i = langs.index_of(tag) ?? return (name, 0)
+    (name, 1 + langs.len() - i)
+}
+
+/// `lang_COUNTRY@MODIFIER` without the encoding.
+priv fn plain_locale(s: str) -> str {
+    let dot = s.find(".") ?? s.len()
+    let at = s.find_from("@", dot) ?? s.len()
+    "${s[0..dot]}${s[at..s.len()]}"
+}
+
+/// The forms of a locale to look for, best first: with country and modifier, with country, with
+/// modifier, and the language alone.
+pub fn locale_forms(locale: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let s = plain_locale(locale)
+    if s.is_empty() || s == "C" || s == "POSIX" {
+        return out
+    }
+    let at = s.find("@") ?? s.len()
+    let under = s[0..at].find("_") ?? at
+    let (lang, country, modifier) = (s[0..under].clone(), s[under..at].clone(), s[at..s.len()].clone())
+    for form in ["$lang$country$modifier", "$lang$country", "$lang$modifier", lang.clone()] {
+        if !out.contains(form) {
+            out.push(form.clone())
+        }
+    }
+    out
+}
+
+/// What a desktop file says, apart from whether `TryExec` is there.
+pub struct Parsed {
+    pub app: App
+    /// False when the file asks not to be shown on this desktop.
+    pub shown: bool
+    /// Not to be shown in menus. All pages of System Settings say so.
+    pub quiet: bool
+    /// The platforms of Qt that a page of System Settings is for, or empty.
+    pub platforms: str
+    pub try_exec: str
+}
+
+priv struct Group {
+    id: str
+    name: Text = Text {}
+    exec: Text = Text {}
+}
+
+/// The command that activates an application over D-Bus, for the files that offer nothing else. The
+/// file's name is then the name on the bus, so anything but a plain one is not usable.
+priv fn activation(dbus: bool, id: str, action: str) -> str {
+    let name = if id.ends_with(".desktop") { id[0..id.len() - 8].clone() } else { "" }
+    for b in std.bytes.of_str("$name$action") {
+        if !(b < 128 && (std.text.is_ascii_alnum(b) || b == '.' || b == '_' || b == '-')) {
+            return ""
+        }
+    }
+    if !dbus || !name.contains(".") || name.starts_with("-") || action.starts_with("-") {
+        ""
+    } else if action.is_empty() {
+        "gapplication launch $name"
+    } else {
+        "gapplication action $name $action"
+    }
+}
+
+/// Read one file. `.None` if it is not an application with a name and a command.
+pub fn parse(text: [u8], id: str, path: str, langs: Vec<str>, desktops: Vec<str>) -> Option<Parsed> {
+    let kind = Text {}
+    let name = Text {}
+    let own_name = Text {}
+    let generic = Text {}
+    let exec = Text {}
+    let icon = Text {}
+    let keywords = Text {}
+    let dir = Text {}
+    let try_exec = Text {}
+    let only = Text {}
+    let not = Text {}
+    let order = Text {}
+    let terminal = false
+    let kinds = Text {}
+    let dbus = false
+    let deleted = false
+    let quiet = false
+    let platforms = Text {}
+    let groups: Vec<Group> = []
+    let ini = Ini {}
+    while ini.next(text) is .Some(p) {
+        let (key, rank) = ranked(p.name(text), langs)
+        if rank == 0 {
+            continue
+        }
+        let raw = p.raw(text)
+        let group: view str = ini.group
+        if group == "Desktop Entry" {
+            match key {
+                "Type" => kind.take(rank, raw)
+                "Name" => {
+                    name.take(rank, raw)
+                    if rank == 1 {
+                        own_name.take(rank, raw)
+                    }
+                }
+                "GenericName" => generic.take(rank, raw)
+                "Exec" => exec.take(rank, raw)
+                "Icon" => icon.take(rank, raw)
+                "Keywords" => keywords.take(rank, raw)
+                "Path" => dir.take(rank, raw)
+                "Categories" => kinds.take(rank, raw)
+                "TryExec" => try_exec.take(rank, raw)
+                "OnlyShowIn" => only.take(rank, raw)
+                "NotShowIn" => not.take(rank, raw)
+                "Actions" => order.take(rank, raw)
+                "Terminal" => terminal = is_true(raw)
+                "DBusActivatable" => dbus = is_true(raw)
+                "NoDisplay" => quiet = is_true(raw)
+                "Hidden" => deleted = is_true(raw)
+                "X-KDE-OnlyShowOnQtPlatforms" => platforms.take(rank, raw)
+                _ => {}
+            }
+        } else if group.starts_with("Desktop Action ") {
+            let action = group["Desktop Action ".len()..group.len()]
+            if action.len() > MAX_TEXT {
+                continue
+            }
+            let at = groups.find_index { g => g.id == action } ?? groups.len()
+            if at == groups.len() {
+                if at == MAX_ACTIONS {
+                    continue
+                }
+                groups.push(Group { id: action.clone() })
+            }
+            match key {
+                "Name" => groups[at].name.take(rank, raw)
+                "Exec" => groups[at].exec.take(rank, raw)
+                _ => {}
+            }
+        }
+    }
+    let title = line(unescape(name.raw))
+    let command = if exec.rank > 0 { unescape(exec.raw) } else { activation(dbus, id, "") }
+    if (kind.rank > 0 && kind.raw != std.bytes.of_str("Application")) || title.is_empty() || !runs(command) {
+        return .None
+    }
+    let words = line(std.text.join(unlist(keywords.raw), " "))
+    let plain = line(unescape(own_name.raw))
+    if !plain.is_empty() && plain != title {
+        words = if words.is_empty() { plain } else { "$words $plain" }
+    }
+    let actions: Vec<AppAction> = []
+    for want in unlist(order.raw) {
+        if groups.find_index({ g => g.id == want }) is .Some(i) && !actions.find_index({ a => a.id == want }).is_some() {
+            let label = line(unescape(groups[i].name.raw))
+            let run = if groups[i].exec.rank > 0 { unescape(groups[i].exec.raw) } else { activation(dbus, id, want) }
+            if !label.is_empty() && runs(run) {
+                actions.push(AppAction { id: want.clone(), name: label, exec: run })
+            }
+        }
+    }
+    let here = only.rank == 0 || meets(unlist(only.raw), desktops)
+    let banned = meets(unlist(not.raw), desktops)
+    .Some(Parsed {
+        app: App {
+            id: id.clone()
+            name: title
+            generic: line(unescape(generic.raw))
+            exec: command
+            icon: icon_name(unescape(icon.raw))
+            keywords: words
+            dir: up_to(unescape(dir.raw), MAX_PATH)
+            terminal
+            emulator: unlist(kinds.raw).contains("TerminalEmulator")
+            path: path.clone()
+            actions
+        }
+        shown: !deleted && here && !banned
+        quiet
+        platforms: unescape(platforms.raw)
+        try_exec: unescape(try_exec.raw)
+    })
+}
+
+priv fn is_true(raw: [u8]) -> bool {
+    raw == std.bytes.of_str("true")
+}
+
+/// Whether a command line is worth keeping: there is a program in it, and it is not absurdly long.
+priv fn runs(exec: str) -> bool {
+    if exec.len() > MAX_EXEC {
+        return false
+    }
+    let argv = split_exec(exec, "", "", "")
+    !argv.is_empty() && !argv[0].is_empty()
+}
+
+priv fn meets(a: Vec<str>, b: Vec<str>) -> bool {
+    for s in a {
+        if b.contains(s) {
+            return true
+        }
+    }
+    false
+}
+
+/// An icon's name or absolute path; empty for what can be neither. Names with a file ending, which the
+/// specification forbids and files have all the same, lose it.
+pub fn icon_name(raw: str) -> str {
+    for b in std.bytes.of_str(raw) {
+        if b < 32 || b == 127 {
+            return ""
+        }
+    }
+    if raw.starts_with("/") {
+        return if raw.len() < 4096 { raw.clone() } else { "" }
+    }
+    if raw.contains("/") || raw.starts_with(".") || raw.len() > 200 {
+        return ""
+    }
+    for ending in [".png", ".svg", ".svgz", ".xpm"] {
+        if raw.ends_with(ending) {
+            return raw[0..raw.len() - ending.len()].clone()
+        }
+    }
+    raw.clone()
+}
+
+/// Split a command line into arguments, by the specification's quoting rules and as leniently as the
+/// reference. Files and addresses (`%f %F %u %U`) are left out, `%i` becomes `--icon NAME`, `%c` the
+/// name, `%k` the desktop file, `%%` a percent sign; other codes vanish. An empty argument in quotes stays,
+/// unless it is empty only because a code vanished: `"%u"` without a file means no argument.
+pub fn split_exec(exec: str, name: str, icon: str, path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let part: Vec<u8> = []
+    let s: [u8] = exec
+    // Codes count inside quotes too: files that write `"%u"` never mean the letters.
+    // Whether the argument counts even if it is empty.
+    let keep = false
+    let gone = false
+    // The quotation mark we are inside of, or 0.
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let c = s[i]
+        i += 1
+        if c == '\\' {
+            if i < s.len {
+                part.push(s[i])
+                i += 1
+            }
+        } else if quote != 0 && c == quote {
+            quote = 0
+        } else if quote == 0 && (c == '"' || c == '\'') {
+            quote = c
+            keep = true
+        } else if quote == 0 && is_space(c) {
+            add(mut out, mut part, keep && !gone)
+            keep = false
+            gone = false
+        } else if c == '%' && i < s.len {
+            match s[i] {
+                '%' => part.push('%')
+                'c' => part.push_str(name)
+                'k' => part.push_str(path)
+                'i' => {
+                    if !icon.is_empty() {
+                        out.push("--icon")
+                        out.push(icon.clone())
+                    }
+                }
+                _ => gone = true
+            }
+            i += 1
+        } else if c != '%' {
+            part.push(c)
+        }
+    }
+    add(mut out, mut part, keep && !gone)
+    out
+}
+
+/// Finish an argument. The text was valid before it was cut at ASCII bytes, so it still is.
+priv fn add(mut out: Vec<str>, mut part: Vec<u8>, keep: bool) {
+    if keep || !part.is_empty() {
+        out.push(std.text.from_utf8_lossy(part))
+        part.clear()
+    }
+}

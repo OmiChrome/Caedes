@@ -1,0 +1,6 @@
+/// Snippets: pieces of text to paste, kept in a TOML file the user may also edit by hand.
+Package {
+    name: "caedes_snippets"
+    deps: [Dep { name: "caedes_core" }, Dep { name: "caedes_search" }]
+    test_caps: [.Fs, .Env]
+}

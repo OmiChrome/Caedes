@@ -1,0 +1,52 @@
+/// Which names are left out of the index, and what a file is by its ending.
+namespace cae.files
+
+/// Endings from src/lib/common/include/common/file-category.hpp by the Vicinae contributors, GPL-3.0.
+priv fn kind_of(name: str, folder: bool) -> u64 {
+    if folder {
+        return FOLDER
+    }
+    let dot = name.rfind(".") ?? return 0
+    // Longer than the longest ending, or a hidden file without one.
+    if name.len() - dot > 9 || dot == 0 {
+        return 0
+    }
+    let end: view str = name[dot + 1..name.len()]
+    match end.lower() {
+        "pdf" | "txt" | "md" | "markdown" | "doc" | "docx" | "odt" | "rtf" | "pages" | "xls" | "xlsx" | "ods" | "csv" | "ppt" | "pptx" | "odp"
+        | "epub" => DOCUMENT
+        "jpg" | "jpeg" | "png" | "gif" | "webp" | "avif" | "bmp" | "tif" | "tiff" | "svg" | "heic" | "ico" => IMAGE
+        _ => 0
+    }
+}
+
+/// Names never listed: hidden ones, and what programs keep for themselves. From
+/// src/file-indexer/src/entry-filter.cpp by the Vicinae contributors, GPL-3.0; what it lists that starts
+/// with a dot is hidden anyway.
+priv fn is_left_out(name: str) -> bool {
+    if name.starts_with(".") || name.ends_with(".noindex") {
+        return true
+    }
+    match name {
+        "__pycache__" | "venv" | "node_modules" | "GPUCache" | "Code Cache" | "CacheStorage" | "Service Worker" | "blob_storage"
+        | "DawnGraphiteCache" | "DawnWebGPUCache" | "__MACOSX" | "lost+found" => true
+        _ => false
+    }
+}
+
+/// Folders that are listed, but not what is in them, because of their name or place. `path` is from the
+/// home folder on. Being only a matter of the path, this is asked anew each time, also of folders that
+/// did not change.
+priv fn is_closed(path: str) -> bool {
+    match path {
+        "anaconda3" | "miniconda3" | "miniforge3" | "go/pkg" | "snap" => return true
+        _ => {}
+    }
+    let name: view str = if (try path.rfind("/")) is .Ok(i) { path[i + 1..path.len()] } else { path[0..path.len()] }
+    match name {
+        "mesa_shader_cache" | "shader_cache" | "ShaderCache" | "GrShaderCache" | "Crashpad" | "crashpad" => true
+        "Cache_Data" => "/$path".contains("/Cache/")
+        "cache" => "/$path".contains("/Shared Dictionary/")
+        _ => false
+    }
+}

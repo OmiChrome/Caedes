@@ -1,0 +1,61 @@
+/// Virtual desktops, over D-Bus. Nothing is subscribed to.
+namespace cae.windows
+
+pub struct Space {
+    pub id: str
+    pub name: str
+    pub current: bool
+}
+
+priv const PROPERTIES: str = "org.kde.KWin /VirtualDesktopManager org.freedesktop.DBus.Properties"
+priv const MANAGER: str = "org.kde.KWin.VirtualDesktopManager"
+/// KWin itself allows 25 or fewer.
+priv const MAX_SPACES: u64 = 32
+/// KWin answers in about 0.2 ms.
+priv const WAIT_MS: i32 = 200
+
+pub fn spaces() -> Vec<Space> needs { cae.bus.Raw } fails { cae.Failed } {
+    try {
+        let current = current_space()?
+        let m = cae.bus.Raw.call("$PROPERTIES Get ss", [MANAGER, "desktops"], WAIT_MS)?
+        read_spaces(mut m, current)?
+    } catch {
+        cae.Failed { .. } | std.Malformed { .. } => fail cae.Failed { what: "The virtual desktops can't be read" }
+    }
+}
+
+priv fn current_space() -> str needs { cae.bus.Raw } fails { cae.Failed, std.Malformed } {
+    let m = cae.bus.Raw.call("$PROPERTIES Get ss", [MANAGER, "current"], WAIT_MS)?
+    if m.str()? == "s" { m.str()? } else { "" }
+}
+
+/// Reads a variant with an array of place, id and name.
+priv fn read_spaces(mut m: cae.bus.Message, current: str) -> Vec<Space> fails { std.Malformed } {
+    let out: Vec<Space> = []
+    if m.str()? != "a(uss)" {
+        fail std.Malformed { at: 0 }
+    }
+    for _i in 0..m.num()? {
+        let place = m.num()?
+        let id = m.str()?
+        let name = clean(m.str()?)
+        if is_id(id) && out.len() < MAX_SPACES {
+            out.push(Space { name: if name.is_empty() { "Desktop ${place + 1}" } else { name }, current: id == current, id })
+        }
+    }
+    out
+}
+
+/// Switches to a virtual desktop.
+pub fn go(space: str) needs { cae.bus.Raw } fails { cae.Failed } {
+    let now = try {
+        let _ = cae.bus.Raw.call("$PROPERTIES Set ssv", [MANAGER, "current", "s", space.clone()], WAIT_MS)?
+        // KWin says yes to a desktop that is not there, and stays where it is.
+        current_space()?
+    } catch {
+        cae.Failed { .. } | std.Malformed { .. } => fail cae.Failed { what: "The virtual desktop can't be changed" }
+    }
+    if now != space {
+        fail cae.Failed { what: reason(7) }
+    }
+}

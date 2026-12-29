@@ -1,0 +1,107 @@
+namespace cae.keys
+
+priv const META_SPACE: i32 = 268435488
+priv const F9: i32 = 0x01000038
+priv const CTRL_A: i32 = 0x04000041
+
+/// `a(ai)`: each key as Qt sends it.
+priv fn held(codes: [i32]) -> Vec<str> {
+    let out: Vec<str> = ["${codes.len}"]
+    for c in codes {
+        put_keys(mut out, [c])
+    }
+    out
+}
+
+/// The answer to `globalShortcutsByKey`: component and label of each owner.
+priv fn owned(by: [(str, str)]) -> Vec<str> {
+    let out: Vec<str> = ["${by.len}"]
+    for (component, label) in by {
+        for w in ["run", "Run", component.clone(), label.clone(), "default", "Default", "1", "$META_SPACE", "0"] {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+test "names and codes agree with Qt" {
+    for (name, code) in [
+        ("Meta+Space", META_SPACE)
+        ("Ctrl+Alt+K", 0x0c00004b)
+        ("F9", F9)
+        ("F35", 0x01000052)
+        ("Meta+Ctrl+Alt+Shift+Enter", 0x1f000004)
+        ("Ctrl++", 0x0400002b)
+        ("Meta+\u{416}", 0x10000416)
+        ("PageUp", 0x01000016)
+        ("Refresh", 0x01000064)
+        ("Meta+0x1000113", 0x11000113)
+    ] {
+        assert key_code(name) == .Some(code)
+        assert key_name(code) == name
+    }
+    for (name, code) in [("super + space", META_SPACE), ("control+shift+escape", 0x07000000), ("Ctrl+PgDown", 0x05000017), ("Return", 0x01000004)] {
+        assert key_code(name) == .Some(code)
+    }
+    for bad in ["", "Meta+", "Meta", "Meta+Meta+K", "Hyper+K", "F0", "F36", "Meta+Nope", "0x", "0x2000000", "Ctrl+A+B", "\u{7}", "a\u{0}", "++"] {
+        assert key_code(bad) is .None
+    }
+    for key in [0x20i32, 0x7f, 0x85, 0xdf, 0x61, 0xd800, 0x110000, 0x01000002, 0x01000053, 0x01000063, 0x01ffffff] {
+        assert key_code(key_name(key | META)) == .Some(key | META)
+    }
+    assert key_name(0) == "" && key_name(-1) == "" && key_name(META) == ""
+}
+
+test "taking a key leaves the owners' other keys, and nobody loses one if any can't be read" {
+    provide { cae.bus.Raw.Fake } {
+        let both = owned([("other", "Other"), ("third", "")])
+        cae.bus.Line.will_answer(["2", "4", "$CTRL_A", "0", "0", "0", "4", "$META_SPACE", "65", "0", "0"])
+        assert handle(mut cae.bus.reply(tag(ASK_TAKE, META_SPACE), both)) is .Some(h) && h is .Failed { .. }
+        assert [s.split(" ")[1].clone() for s in cae.bus.Line.sent()] == ["shortcutKeys", "shortcutKeys"]
+        cae.bus.Line.will_answer(held([CTRL_A, META_SPACE]))
+        // A sequence of two keys that only starts with ours is another one.
+        cae.bus.Line.will_answer(["2", "4", "$META_SPACE", "0", "0", "0", "4", "$META_SPACE", "65", "0", "0"])
+        assert handle(mut cae.bus.reply(tag(ASK_TAKE, META_SPACE), both)) is .None
+        let log = cae.bus.Line.sent()
+        assert log[2] == "0 setForeignShortcutKeys 4 other run Other Run 1 4 $CTRL_A 0 0 0"
+        assert log[3] == "0 setForeignShortcutKeys 4 third run  Run 1 4 $META_SPACE 65 0 0"
+        assert log.len() == 6 && log[5].starts_with("${tag(CHANGED, META_SPACE)} setShortcutKeys") && log[5].ends_with(" 6")
+        assert handle(mut cae.bus.reply(tag(CHANGED, META_SPACE), held([META_SPACE]))) is .Some(h) && h is .Set { shortcut } && shortcut == "Meta+Space"
+    }
+}
+
+test "signals are ours only when they name us" {
+    provide { cae.bus.Raw.Fake } {
+        for (component, action, ours) in [("caedes", "toggle", true), ("caedes", "other", false), ("kwin", "toggle", false)] {
+            assert (handle(mut cae.bus.signal(PRESSES, [component.clone(), action.clone(), "0"])) is .Some(h) && h is .Pressed) == ours
+            let edit: Vec<str> = ["4", component.clone(), action.clone(), "A", "B", "1", "4", "$F9", "0", "0", "0"]
+            assert (handle(mut cae.bus.signal(CHANGES, edit)) is .Some(h) && h is .Set { shortcut } && shortcut == "F9") == ours
+        }
+        assert handle(mut cae.bus.signal(OWNER, [SERVICE, ":1.1", ""])) is .None
+        assert handle(mut cae.bus.signal(OWNER, [SERVICE, "", ":1.9"])) is .Some(h) && h is .Back
+        assert cae.bus.Line.sent().is_empty()
+    }
+}
+
+test "what fails or makes no sense is told in a sentence, and nothing is claimed" {
+    provide { cae.bus.Raw.Fake } {
+        for step in 1u32..7 {
+            let t = tag(step, META_SPACE)
+            for (error, want) in [("NoReply", "Plasma's shortcut service does not answer"), ("Failed", "The shortcut was not set: because")] {
+                assert handle(mut cae.bus.fault(t, "org.freedesktop.DBus.Error.$error", "because")) is .Some(h) && h is .Failed { what } && what == want
+            }
+            for bad in ["", "x", "99999999999999999999", "1", "1 4 65"] {
+                assert handle(mut cae.bus.reply(t, bad.split(" "))) is .Some(h) && h is .Failed { .. }
+            }
+        }
+        for id in [PRESSES, OWNER, CHANGES] {
+            assert handle(mut cae.bus.signal(id, ["9"])) is .None
+            assert handle(mut cae.bus.reply(id, ["0"])) is .None
+        }
+        assert cae.bus.Line.sent().is_empty()
+        cae.bus.Line.break_bus()
+        for r in [try start("Meta+Space"), try change("F9", false), try change("", true)] {
+            assert r is .Err(f) && f.what == "Plasma's shortcut service does not answer"
+        }
+    }
+}

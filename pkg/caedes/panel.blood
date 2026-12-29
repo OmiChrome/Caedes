@@ -1,0 +1,444 @@
+/// How the panel behaves: typing, moving, menus, dialogs and forms. It knows nothing of any single
+/// screen, and touches the system only to measure and paint, and to let a screen read what it shows.
+namespace cae.app
+
+/// Longest search text, in bytes.
+pub const MAX_QUERY: u64 = 1024
+/// Longest text in a form's field, in bytes: one snippet.
+pub const MAX_FIELD: u64 = 65536
+
+pub struct Panel {
+    pub view: cae.View = cae.View { status: "" }
+    pub ui: cae.render.Ui = cae.render.Ui {}
+    pub frame: cae.Frame = cae.Frame {}
+    pub metrics: cae.Metrics = cae.Metrics {}
+    /// Shown in place of `cae.USE`.
+    pub use_title: str = "Copy"
+    /// The action a dialog is asking about.
+    priv asking: str = ""
+    /// The item the menu or the dialog is about.
+    priv about: str = ""
+    /// Real pixels scrolled but not yet a whole design unit.
+    priv spare: i32 = 0
+}
+
+/// Start a screen afresh.
+pub fn Panel.reset(mut p: Panel) {
+    p.ui = cae.render.Ui { text_percent: p.ui.text_percent }
+}
+
+/// Drop everything that is only needed while the panel shows.
+pub fn Panel.forget(mut p: Panel) {
+    p.view = cae.View { status: "" }
+    p.frame = cae.Frame {}
+    p.ui.menu = .None
+    p.ui.ask = .None
+    p.ui.said = ""
+}
+
+/// The id under the selection, or empty.
+pub fn Panel.selected(p: Panel) -> str {
+    p.view.id(p.ui.at)
+}
+
+/// Ask the command for its view again. `keep` holds the selection on the same item if it is still
+/// there; otherwise the first item is selected.
+pub fn Panel.refresh(mut p: Panel, mut c: Deck, keep: bool) needs { cae.Disk } {
+    let was = p.ui.at
+    let old = p.selected()
+    c.prepare(p.ui.query)
+    p.view = c.view(p.ui.query)
+    let at: u64 = 0
+    if keep && p.view.form is .Some(_) {
+        at = if was < p.view.count() { was } else { 0 }
+    } else if keep {
+        at = p.view.index_of(old) ?? 0
+    } else {
+        p.ui.scroll = 0
+    }
+    p.select(mut c, at)
+}
+
+/// Select this item again, if it is still there.
+pub fn Panel.restore(mut p: Panel, mut c: Deck, item: str) needs { cae.Disk } {
+    p.select(mut c, p.view.index_of(item) ?? 0)
+}
+
+priv fn Panel.select(mut p: Panel, mut c: Deck, at: u64) needs { cae.Disk } {
+    p.ui.at = at
+    p.ui.scroll = cae.render.scroll_to(p.metrics, p.view, at, p.ui.scroll)
+    p.look_at(mut c)
+}
+
+/// The selection is new: show what Enter would do, and the item in the pane beside the list.
+priv fn Panel.look_at(mut p: Panel, mut c: Deck) needs { cae.Disk } {
+    p.ui.primary = ""
+    let item = p.selected()
+    if item.is_empty() || p.view.form is .Some(_) { return }
+    if p.actions(c, item).get_view(0) is .Some(first) {
+        p.ui.primary = first.title.clone()
+    }
+    c.point_at(item)
+    if c.detail(item) is .Some(d) {
+        p.view.detail = .Some(d.clone())
+    }
+    // A grid shows no titles, so the footer names the cell.
+    if p.view.columns > 0 && p.view.item(p.ui.at) is .Some(it) {
+        p.view.status = it.title.clone()
+    }
+}
+
+/// What can be done to an item. "Use this" says what it will do: paste into a named window, or copy.
+priv fn Panel.actions(p: Panel, c: Deck, item: str) -> Vec<cae.Action> {
+    let all = c.actions(item)
+    for a in mut all {
+        if a.title == cae.USE {
+            a.title = p.use_title.clone()
+        }
+    }
+    all
+}
+
+/// Whether the next key combination becomes a shortcut.
+pub fn Panel.capturing(p: Panel) -> bool {
+    p.view.form is .Some(f) && !f.editing.is_empty() && p.ui.at < f.rows.len() && f.rows[p.ui.at].control is .Keys(_)
+}
+
+/// Whether keys go into a line of text now.
+pub fn Panel.typing(p: Panel) -> bool {
+    if p.ui.ask is .Some(_) || p.ui.menu is .Some(_) { return false }
+    if p.view.form is .Some(f) { !f.editing.is_empty() && !p.capturing() } else { true }
+}
+
+/// Add a text to that line. The search is one line; a field keeps line breaks.
+pub fn Panel.type_in(mut p: Panel, mut c: Deck, text: str) needs { cae.Disk } {
+    let form = p.view.form is .Some(_)
+    let new = if form { text.clone() } else { text.trim().replace("\r", "").replace("\n", " ").replace("\t", " ") }
+    let most = if form { MAX_FIELD } else { MAX_QUERY }
+    let room = most - std.num.min(most, p.ui.query.len())
+    p.ui.query.push(new[0..new.floor_char_boundary(std.num.min(room, new.len()))])
+    p.ui.said = ""
+    p.refresh(mut c, form)
+}
+
+/// Ask before `action` runs on `item`.
+pub fn Panel.question(mut p: Panel, action: str, item: str, q: cae.Confirm) {
+    p.ui.ask = .Some(q.clone())
+    p.asking = action.clone()
+    p.about = item.clone()
+}
+
+/// Lay out and show what the panel holds now.
+pub fn Panel.paint(mut p: Panel, t: cae.Theme) needs { cae.Shell, cae.render.Icons } fails { cae.Failed } {
+    cae.render.draw(mut p.frame, p.view, p.ui, t, cae.Shell.scale())
+    cae.Shell.paint(p.frame)?
+}
+
+/// Handle one event. The answer is for the app; the panel has already changed itself.
+pub fn Panel.handle(mut p: Panel, mut c: Deck, e: cae.Event) -> cae.Effect needs { cae.Shell, cae.Disk } {
+    match e {
+        .Key { key, text, mods, held } => {
+            if held && !p.may_repeat(key, text, mods) { return .None }
+            p.ui.said = ""
+            if p.ui.ask is .Some(_) {
+                dialog_key(mut p, mut c, key)
+            } else if p.ui.menu is .Some(menu) {
+                menu_key(mut p, mut c, menu.actions.clone(), key, mods)
+            } else if p.view.form is .Some(f) {
+                form_key(mut p, mut c, f.clone(), key, text, mods)
+            } else {
+                list_key(mut p, mut c, key, text, mods)
+            }
+        }
+        .Click { x, y } => click(mut p, mut c, x, y)
+        .Move { x, y } => {
+            let on = p.frame.hit(x, y)
+            if on is .Some(.Action { at }) && p.ui.ask is .None {
+                p.ui.menu_at = at
+            } else if on is .Some(.Item { at }) && at != p.ui.at {
+                p.ui.at = at
+                p.look_at(mut c)
+            }
+            .None
+        }
+        .Scroll { dy } => {
+            if p.ui.ask is .None && p.ui.menu is .None {
+                let scale = cae.Shell.scale()
+                let total = p.spare + dy * 120
+                p.spare = total % scale
+                p.ui.scroll = cae.render.clamp_scroll(p.metrics, p.view, p.ui.scroll + total / scale)
+            }
+            .None
+        }
+        .Paint | .Lost | .Gone => .None
+    }
+}
+
+/// Whether a key that is only held down may go on working. Typing and moving may. Nothing that
+/// starts, changes or confirms something may: a held Enter must never answer the question it raised.
+priv fn Panel.may_repeat(p: Panel, key: str, text: str, mods: cae.Mods) -> bool {
+    match key {
+        "Up" | "Down" | "Left" | "Right" | "PageUp" | "PageDown" | "Backspace" => return true
+        "J" | "K" | "W" if mods == (cae.Mods { ctrl: true }) => return true
+        _ => {}
+    }
+    let typing = if p.view.form is .Some(f) { !f.editing.is_empty() } else { true }
+    typing && !text.is_empty()
+}
+
+/// 1 for a key that moves down, -1 for one that moves up, else 0.
+priv fn direction(key: str, mods: cae.Mods) -> i64 {
+    let ctrl = mods.ctrl && !mods.shift
+    if key == "Down" || (key == "J" && ctrl) {
+        1
+    } else if key == "Up" || (key == "K" && ctrl) {
+        0 - 1
+    } else {
+        0
+    }
+}
+
+/// The place `by` further round a ring of `n`.
+priv fn around(at: u64, by: i64, n: u64) -> u64 {
+    ((at + n).to_i64() + by).to_u64() % n
+}
+
+/// Move by `by` rows, wrapping at the ends when a single step crosses them.
+priv fn step(mut p: Panel, mut c: Deck, by: i64) needs { cae.Disk } {
+    let n = p.view.count()
+    if n == 0 { return }
+    let to = p.ui.at.to_i64() + by
+    let inside = std.num.clamp(to, 0, n.to_i64() - 1).to_u64()
+    p.select(mut c, if by.abs() == 1 { around(p.ui.at, by, n) } else { inside })
+}
+
+/// Carry out an action, asking first when it wants that.
+priv fn act(mut p: Panel, mut c: Deck, item: str, a: cae.Action) -> cae.Effect needs { cae.Disk } {
+    p.ui.menu = .None
+    if a.confirm is .Some(q) {
+        p.question(a.id, item, q)
+        return .None
+    }
+    c.run(a.id, item, p.ui.query)
+}
+
+/// The action whose shortcut this is, carried out; `.None` if there is none.
+priv fn by_key(
+    mut p: Panel, mut c: Deck, item: str, actions: Vec<cae.Action>, key: str, mods: cae.Mods,
+) -> Option<cae.Effect> needs { cae.Disk } {
+    for a in actions {
+        if a.matches(key, mods) { return .Some(act(mut p, mut c, item, a)) }
+    }
+    .None
+}
+
+/// What Enter does.
+priv fn primary(mut p: Panel, mut c: Deck) -> cae.Effect needs { cae.Disk } {
+    let item = p.selected()
+    if item.is_empty() { return .None }
+    let first = p.actions(c, item).get_cloned(0) ?? return .None
+    act(mut p, mut c, item, first)
+}
+
+/// Open or close the Actions menu.
+priv fn toggle_menu(mut p: Panel, c: Deck) {
+    let item = p.selected()
+    if p.ui.menu is .Some(_) || item.is_empty() {
+        p.ui.menu = .None
+        return
+    }
+    let actions = p.actions(c, item)
+    if !actions.is_empty() && p.view.item(p.ui.at) is .Some(it) {
+        p.ui.menu = .Some(cae.render.Menu { title: it.title.clone(), actions })
+        p.ui.menu_at = 0
+        p.about = item
+    }
+}
+
+priv fn dialog_key(mut p: Panel, mut c: Deck, key: str) -> cae.Effect needs { cae.Disk } {
+    if key == "Enter" { return confirmed(mut p, mut c) }
+    if key == "Esc" {
+        p.ui.ask = .None
+    }
+    .None
+}
+
+priv fn confirmed(mut p: Panel, mut c: Deck) -> cae.Effect needs { cae.Disk } {
+    p.ui.ask = .None
+    c.run(p.asking, p.about, p.ui.query)
+}
+
+priv fn menu_key(
+    mut p: Panel, mut c: Deck, actions: Vec<cae.Action>, key: str, mods: cae.Mods,
+) -> cae.Effect needs { cae.Disk } {
+    if key == "Esc" || (key == "B" && mods.ctrl) {
+        p.ui.menu = .None
+        return .None
+    }
+    let item = p.about.clone()
+    if key == "Enter" { return act(mut p, mut c, item, actions[p.ui.menu_at]) }
+    if by_key(mut p, mut c, item, actions, key, mods) is .Some(out) { return out.clone() }
+    p.ui.menu_at = around(p.ui.menu_at, direction(key, mods), actions.len())
+    .None
+}
+
+priv fn list_key(mut p: Panel, mut c: Deck, key: str, text: str, mods: cae.Mods) -> cae.Effect needs { cae.Disk } {
+    if key == "Esc" {
+        if p.ui.query.is_empty() {
+            return if p.view.back { .Back } else { .Close }
+        }
+        p.ui.query = ""
+        p.refresh(mut c, false)
+        return .None
+    }
+    if key == "B" && mods.ctrl {
+        toggle_menu(mut p, c)
+        return .None
+    }
+    let by = direction(key, mods) * std.num.max(p.view.columns, 1).to_i64()
+    match key {
+        "Left" if p.view.columns > 0 => by = 0 - 1
+        "Right" if p.view.columns > 0 => by = 1
+        "PageUp" => by = 0 - 8
+        "PageDown" => by = 8
+        _ => {}
+    }
+    if by != 0 {
+        step(mut p, mut c, by)
+        return .None
+    }
+    let chips = p.view.chips.len()
+    if key == "Tab" && chips > 0 {
+        return c.run("chip:${around(p.view.chip, if mods.shift { 0 - 1 } else { 1 }, chips)}", "", p.ui.query)
+    }
+    let item = p.selected()
+    if !item.is_empty() && (mods.ctrl || mods.alt) {
+        let actions = p.actions(c, item)
+        if by_key(mut p, mut c, item, actions, key, mods) is .Some(out) { return out.clone() }
+    }
+    if key == "Enter" && mods == (cae.Mods {}) { return primary(mut p, mut c) }
+    if edit(mut p.ui.query, key, text, mods, MAX_QUERY) {
+        p.refresh(mut c, false)
+    } else if key == "Backspace" && p.view.back {
+        return .Back
+    }
+    .None
+}
+
+priv fn form_key(
+    mut p: Panel, mut c: Deck, f: cae.Form, key: str, text: str, mods: cae.Mods,
+) -> cae.Effect needs { cae.Disk } {
+    let row = p.selected()
+    if !f.editing.is_empty() {
+        if key == "Esc" { return c.run("stop", row, "") }
+        if p.capturing() {
+            let combo = combo_name(key, mods)
+            return if key == "Backspace" || !combo.is_empty() { c.run("keys", row, if key == "Backspace" { "" } else { combo }) } else { .None }
+        }
+        if key == "Enter" && !mods.shift { return c.run("save", row, p.ui.query) }
+        // Enter saves, so a new line in a longer text is Shift+Enter.
+        if edit(mut p.ui.query, key, if key == "Enter" { "\n" } else { text }, mods, MAX_FIELD) {
+            p.refresh(mut c, true)
+        }
+        return .None
+    }
+    let by = direction(key, mods)
+    if by != 0 {
+        step(mut p, mut c, by)
+        return .None
+    }
+    match key {
+        "Esc" => c.run("back", row, "")
+        "Tab" if f.tabs.len() > 0 => go_to_tab(mut p, mut c, around(f.tab, if mods.shift { 0 - 1 } else { 1 }, f.tabs.len()))
+        "Left" => c.run("less", row, "")
+        "Right" => c.run("more", row, "")
+        "Enter" | "Space" => begin(mut p, mut c, 0)
+        _ => .None
+    }
+}
+
+priv fn go_to_tab(mut p: Panel, mut c: Deck, to: u64) -> cae.Effect needs { cae.Disk } {
+    p.ui.at = 0
+    p.ui.scroll = 0
+    c.run("tab:$to", "", "")
+}
+
+/// Use the selected row of a form. `part` is a swatch's place plus 1, or 0 for the whole row.
+priv fn begin(mut p: Panel, mut c: Deck, part: u64) -> cae.Effect needs { cae.Disk } {
+    p.ui.query = ""
+    if p.view.form is .Some(f) && p.ui.at < f.rows.len() && f.rows[p.ui.at].control is .Field(s) {
+        p.ui.query = s.clone()
+    }
+    c.run(if part > 0 { "pick:${part - 1}" } else { "use" }, p.selected(), "")
+}
+
+priv fn click(mut p: Panel, mut c: Deck, x: i32, y: i32) -> cae.Effect needs { cae.Disk } {
+    let .Some(target) = p.frame.hit(x, y) else { return .None }
+    if p.view.form is .Some(f) && !f.editing.is_empty() && p.ui.ask is .None && target != .Panel {
+        // A click elsewhere keeps what was typed. If that went well, the click then does its own work.
+        let row = f.editing.clone()
+        let kept = if p.capturing() { c.run("stop", row, "") } else { c.run("save", row, p.ui.query) }
+        if kept != .Refresh && kept != .None { return kept }
+        p.refresh(mut c, true)
+    }
+    match target {
+        .Item { at } => {
+            p.select(mut c, at)
+            return primary(mut p, mut c)
+        }
+        .Action { at } => {
+            if p.ui.menu is .Some(menu) && menu.actions.get_cloned(at) is .Some(a) {
+                let item = p.about.clone()
+                return act(mut p, mut c, item, a)
+            }
+        }
+        .Chip { at } => return c.run("chip:$at", "", p.ui.query)
+        .Tab { at } => return go_to_tab(mut p, mut c, at)
+        .Row { at, part } => {
+            p.select(mut c, at)
+            return begin(mut p, mut c, part)
+        }
+        .Back => return .Back
+        .Primary => return primary(mut p, mut c)
+        .ActionsButton => toggle_menu(mut p, c)
+        .Ok => return confirmed(mut p, mut c)
+        .Cancel => {
+            p.ui.ask = .None
+            p.ui.menu = .None
+        }
+        .Panel => {}
+    }
+    .None
+}
+
+/// Apply a key to a line of text. True if it changed.
+pub fn edit(mut s: str, key: str, text: str, mods: cae.Mods, most: u64) -> bool {
+    let was = s.len()
+    if key == "U" && mods.ctrl {
+        s = ""
+    } else if mods.ctrl && (key == "Backspace" || key == "W") {
+        // Trailing spaces, then one word.
+        let words = s.trim_end()
+        let end = if (try words.rfind(" ")) is .Ok(at) { at + 1 } else { 0 }
+        s = words[0..end].clone()
+    } else if key == "Backspace" {
+        s = s[0..s.floor_char_boundary(std.num.max(was, 1) - 1)].clone()
+    } else if was + text.len() <= most {
+        s.push(text)
+    }
+    s.len() != was
+}
+
+/// `Ctrl+Alt+K` for a pressed combination; empty without a modifier, unless it is an F key.
+pub fn combo_name(key: str, mods: cae.Mods) -> str {
+    let f_key = key.len() > 1 && key.starts_with("F")
+    if key.is_empty() || !(mods.ctrl || mods.alt || mods.meta || f_key) { return "" }
+    let out = ""
+    for (on, name) in [(mods.meta, "Meta+"), (mods.ctrl, "Ctrl+"), (mods.alt, "Alt+"), (mods.shift, "Shift+")] {
+        if on {
+            out.push(name)
+        }
+    }
+    out.push(key)
+    out
+}

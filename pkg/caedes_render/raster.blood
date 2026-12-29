@@ -1,0 +1,11 @@
+/// The rasteriser and text engine in `raster.c`, `path.c` and `text.c`.
+namespace cae.render
+
+pub shareable extern service Raster {
+    /// Draws the bands that changed; returns first and end row in the high and low half, 0 for none.
+    fn draw(px: u64, w: i32, h: i32, ops: [cae.Op], text: [u8], mut bands: [u64]) -> u64 = "cae_raster";
+    fn picture(slot: u32, path: [u8]) -> i32 = "cae_picture";
+    fn font(pattern: [u8]) -> i32 = "cae_font";
+    fn measure(s: [u8], size64: i32, face: i32) -> i32 = "cae_measure";
+    fn trim() = "cae_text_trim";
+}

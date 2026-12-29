@@ -1,0 +1,86 @@
+/// Every colour and size the renderer uses. Drawing code holds none of its own.
+namespace cae
+
+/// Colours are `0xAARRGGBB`, not premultiplied. Values here are the default Caedes theme,
+/// read off `docs/design/`.
+@derive(Copy, Eq)
+pub struct Colors {
+    pub background: u32 = 0xff120d0f
+    pub footer: u32 = 0xff180f12
+    pub border: u32 = 0xff33262a
+    pub separator: u32 = 0xff2c1f22
+    pub text: u32 = 0xfff5f1f0
+    pub muted: u32 = 0xffa39c9c
+    pub selection: u32 = 0xff681322
+    pub on_selection: u32 = 0xfffff6f6
+    pub on_selection_muted: u32 = 0xffffc5cc
+    pub accent: u32 = 0xffc22039
+    pub accent_edge: u32 = 0xffe0304a
+    pub brand: u32 = 0xffd8213b
+    /// Matched letters in a title.
+    pub mark: u32 = 0xffff8fa0
+    /// The same on the selected row.
+    pub mark_on_selection: u32 = 0xffff8fa0
+    pub danger: u32 = 0xffff7385
+    pub danger_button: u32 = 0xffb5182e
+    pub keycap: u32 = 0xff2a2023
+    pub on_keycap: u32 = 0xffe4dcdc
+    pub chip: u32 = 0xff221719
+    pub surface: u32 = 0xff1e1417
+    pub surface_border: u32 = 0xff54343b
+    pub button: u32 = 0xff33262a
+    pub track: u32 = 0xff33262a
+    pub switch_off: u32 = 0xff43343a
+    pub knob: u32 = 0xffffffff
+    /// Laid over the panel under a dialog.
+    pub scrim: u32 = 0x8c000000
+    /// Laid over the screen behind the panel when dimming is on.
+    pub dim: u32 = 0x59000000
+}
+
+/// Sizes in design units: 1 unit is 1 pixel at scale 1.
+@derive(Copy, Eq)
+pub struct Metrics {
+    pub width: i32 = 770
+    pub height: i32 = 480
+    pub radius: i32 = 10
+    pub header: i32 = 60
+    pub footer: i32 = 41
+    pub row: i32 = 40
+    pub section: i32 = 32
+    pub row_radius: i32 = 6
+    /// The corner cut from the selected row, our mark.
+    pub cut: i32 = 14
+    pub inset: i32 = 8
+    pub pad: i32 = 20
+    pub icon: i32 = 24
+    pub line_icon: i32 = 20
+    pub split: i32 = 309
+    pub sidebar: i32 = 190
+    pub text_input: i32 = 18
+    pub text_title: i32 = 14
+    pub text_body: i32 = 13
+    pub text_small: i32 = 12
+    pub text_cap: i32 = 11
+}
+
+pub struct Theme {
+    pub id: str = "caedes"
+    pub name: str = "Caedes"
+    pub dark: bool = true
+    pub colors: Colors = Colors {}
+    pub metrics: Metrics = Metrics {}
+}
+
+/// `a` over `b` by `permille` of `a`, keeping `b`'s alpha.
+pub fn blend(a: u32, b: u32, permille: u32) -> u32 {
+    let out: u32 = b & 0xff000000
+    for i in 0..3 {
+        let sh: u32 = i.to_u32() * 8
+        let ca: u32 = (a >> sh) & 255
+        let cb: u32 = (b >> sh) & 255
+        let c: u32 = (ca * permille + cb * (1000 - permille) + 500) / 1000
+        out |= c << sh
+    }
+    out
+}

@@ -1,0 +1,5 @@
+.blood/
+dist/
+out/
+.claude/worktrees/
+pkg/*/protocols/

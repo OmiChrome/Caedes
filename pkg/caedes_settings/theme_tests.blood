@@ -1,0 +1,126 @@
+namespace cae.theme
+
+/// A made-up theme that uses every way to write a colour.
+priv const DUSK: str = """
+[meta]
+name = "Dusk"
+description = "Made up"
+variant = "dark"
+icon = "none.png"
+
+[colors.core]
+background = "#101820"
+foreground = "#E0E8F0"
+secondary_background = "0a1016"
+border = "#345"
+accent = "colors.accents.magenta"
+
+[colors.accents]
+magenta = { name = "#804080", lighter = 150 }
+red = "colors.core.nothing"
+blue = "no such colour"
+
+[colors.text]
+muted = { name = "colors.core.foreground", opacity = 0.6 }
+
+[colors.list.item]
+selection = { background = "#80ff0000", foreground = "colors.text.default" }
+
+[colors.input]
+border = { name = "colors.core.border", darker = 100 }
+"""
+
+/// A made-up light theme that leaves almost everything out.
+priv const DAWN: str = """
+[meta]
+name = "Dawn"
+variant = "light"
+[colors.core]
+background = "#fffaf0"
+foreground = "#302010"
+accent = "#c06000"
+"""
+
+priv fn parse(id: str, text: str) -> cae.Theme fails { cae.Failed } {
+    let family: Vec<Palette> = [read_palette(id, text)?]
+    if built_in(family[0].inherits) is .Some(t) {
+        family.push(as_palette(t))
+    }
+    build(id, move family)?
+}
+
+test "every way to write a colour" {
+    let t = parse("dusk", DUSK)?
+    let c = t.colors
+    assert t.id == "dusk" && t.name == "Dusk" && t.dark
+    assert c.background == 0xff101820 && c.text == 0xffe0e8f0
+    assert c.footer == 0xff0a1016
+    // 60 percent of e0e8f0 over 101820.
+    assert c.muted == 0xff8d959d
+    // Half red over the background.
+    assert c.selection == 0xff880c10
+    assert c.on_selection == c.text
+    // 804080 at 150 percent.
+    assert c.accent_edge == 0xffc060c0
+    // A reference to darker = 100 halves the brightness.
+    assert c.surface_border == 0xff1a222b
+    assert c.border == 0xff384b5e
+    // A reference to nothing is as good as no colour.
+    let red = parse("red", DUSK.replace("red = \"colors.core.nothing\"", ""))?
+    assert c.danger == red.colors.danger && c.danger != c.text
+    assert t.metrics == (cae.Metrics {})
+}
+
+test "files that make no sense are refused by name" {
+    let deep = std.text.repeat("[", 5000)
+    let circle = "[colors.core]\nbackground = \"colors.core.accent\"\naccent = \"colors.core.background\"\n"
+    for text in ["", "[", "x = 1", "colors = 3", "x = $deep", circle, std.text.repeat("#", MAX_FILE + 1)] {
+        match try parse("odd", text) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.what.starts_with("The theme ") && e.what.len() < 200
+        }
+    }
+}
+
+test "folders, parents and links to other places" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "/usr/share:relative")
+        assert folders() == [
+            "/home/user/.config/caedes/themes"
+            "/home/user/.local/share/caedes/themes"
+            "/usr/share/caedes/themes"
+            "/home/user/.local/share/vicinae/themes"
+            "/usr/share/vicinae/themes"
+        ]
+        let (mine, others) = ("/home/user/.config/caedes/themes", "/usr/share/vicinae/themes")
+        std.sys.Fs.make_dir_all(mine)?
+        std.sys.Fs.make_dir_all(others)?
+        std.sys.write_text("$mine/dusk.toml", DUSK)?
+        std.sys.write_text("$mine/notes.txt", DUSK)?
+        std.sys.write_text("$mine/broken.toml", "[")?
+        std.sys.write_text("$mine/caedes.toml", DAWN)?
+        std.sys.write_text("$mine/child.toml", "[meta]\nname = \"Child\"\ninherits = \"dusk\"\n[colors.core]\naccent = \"#00ffff\"\n")?
+        std.sys.write_text("$mine/loop.toml", "[meta]\nname = \"Loop\"\ninherits = \"loop2\"\n[colors]\n")?
+        std.sys.write_text("$mine/loop2.toml", "[meta]\nname = \"Loop 2\"\ninherits = \"loop\"\n[colors]\n")?
+        std.sys.write_text("$others/dusk.toml", DAWN)?
+        std.sys.write_text("$others/dawn.toml", DAWN)?
+        std.sys.write_text("/home/user/secret.toml", DAWN)?
+        let ids: Vec<str> = []
+        for s in list() {
+            ids.push(s.id.clone())
+        }
+        // Real folders are listed by name; the ones in memory are not.
+        assert ids[0] == "caedes" && ids[1] == "caedes-light" && ids[6] == "dawn"
+        ids.sort()
+        assert ids == ["caedes", "caedes-light", "child", "dawn", "dusk", "loop", "loop2"]
+        assert load("dusk")?.name == "Dusk"
+        assert load("caedes")?.dark
+        let child = load("child")?
+        assert child.colors.background == 0xff101820 && child.colors.accent_edge == 0xff00ffff
+        assert load("loop")?.name == "Loop"
+        for id in ["../../../secret", "/home/user/secret", "", ".", "dusk.toml", "broken", "a\u{0}b", std.text.repeat("x", 5000)] {
+            assert (try load(id)).is_err()
+        }
+    }
+}

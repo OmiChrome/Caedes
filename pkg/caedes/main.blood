@@ -1,0 +1,279 @@
+/// The command line and the event loop.
+namespace cae.app
+
+priv const HELP: str = "caedes: a small launcher for KDE Plasma
+
+  caedes            start and stay hidden
+  caedes toggle     open or close the panel, starting Caedes if needed
+  caedes show       open the panel
+  caedes settings   open the settings; also: clipboard, files, windows, emoji, snippets
+  caedes hide       close the panel
+  caedes state      print what the panel shows
+  caedes quit       stop
+"
+
+/// What the loop waits for, by place: requests from the command line, changes on disk, the bus, a copy
+/// being read, and the workers that draw icons, list files and prepare a preview.
+priv const CONTROL: u64 = 0
+priv const DISK: u64 = 1
+priv const BUS: u64 = 2
+priv const COPY: u64 = 3
+priv const ICONS: u64 = 4
+priv const FILES: u64 = 5
+priv const PICTURE: u64 = 6
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    provide {
+        cae.shell.Wl
+        cae.shell.Data
+        cae.shell.Watch.Live
+        cae.clip.Decode
+        cae.shell.Sys
+        cae.render.Raster
+        cae.shell.Live
+        cae.shell.Copy
+        cae.shell.Paste
+        cae.apps.Sys
+        cae.apps.Draw
+        cae.apps.Start
+        cae.apps.Focused
+        cae.bus.Sd
+        cae.bus.Live
+        cae.tray.Icon
+        std.os.Libc
+        cae.files.Calm
+        cae.windows.Wl
+        cae.windows.Live
+        std.sys.Random.Live
+        cae.power.Live
+        cae.keys.Plasma
+        cae.apps.File
+    } {
+        try { command()? } catch {
+            cae.Failed { what } => {
+                std.sys.Stdio.eprintln("caedes: $what")
+                1
+            }
+            std.sys.IoError { .. } => 1
+        }
+    }
+}
+
+priv fn command() -> u8 needs { std.sys.Stdio, std.os.Libc, cae.files.Calm, cae.clip.Decode, World, cae.shell.Sys, cae.shell.Wl, cae.shell.Timing, cae.apps.Draw }
+fails { cae.Failed, std.sys.IoError } {
+    let word = std.sys.Env.arg(0) ?? "serve"
+    let opens = word == "toggle" || word == "show" || (word != "home" && screen_of(word) is .Some(_))
+    if opens || word == "hide" || word == "state" || word == "quit" {
+        // The time of the press travels along, so that latency reports cover the whole way.
+        if ask("$word ${cae.shell.Sys.mono_ns()}")? is .Some(answer) {
+            std.sys.Stdio.write_out(answer)?
+            return 0
+        }
+        if !opens { fail cae.Failed { what: "not running" } }
+        return serve(.Some(screen_of(word) ?? .Home))?
+    }
+    match word {
+        "serve" => return serve(.None)?
+        "worker" => {
+            let words = std.os.args()
+            match std.sys.Env.arg(1) ?? "" {
+                "icons" => cae.apps.worker()?
+                "files" => cae.files.worker()?
+                "picture" => cae.clip.picture(words.slice(2, words.len()))?
+                _ => fail cae.Failed { what: "unknown worker" }
+            }
+        }
+        "help" | "--help" | "-h" => std.sys.Stdio.write_out(HELP)?
+        _ => {
+            std.sys.Stdio.eprintln("caedes: unknown command `$word`\n$HELP")
+            return 2
+        }
+    }
+    0
+}
+
+priv fn socket() -> str needs { std.sys.Env } fails { cae.Failed } {
+    let .Some(dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else {
+        fail cae.Failed { what: "XDG_RUNTIME_DIR is not set" }
+    }
+    "$dir/caedes.sock"
+}
+
+/// Send a request to the running copy; `.None` if there is none.
+priv fn ask(what: str) -> Option<str> needs { std.sys.Env, cae.shell.Sys } fails { cae.Failed } {
+    let out: Vec<u8> = std.Vec.filled(8192, 0u8)
+    let n = cae.shell.Sys.send(socket()?, what, mut out)
+    if n == 0 - 2 { fail cae.Failed { what: "Caedes is running but does not answer" } }
+    if n < 0 { return .None }
+    .Some(std.text.from_utf8_slice(out[0..n.to_u64()]) ?? "")
+}
+
+/// Stay and answer until told to quit.
+priv fn serve(open: Option<cae.Screen>) -> u8 needs { std.sys.Stdio, World, cae.shell.Sys, cae.shell.Wl, cae.shell.Timing }
+fails { cae.Failed } {
+    let control = cae.shell.Sys.listen(socket()?)
+    if control == 0 - 2 {
+        // The service file knows this code: starting again would not help.
+        std.sys.Stdio.eprintln("caedes: already running")
+        return 3
+    }
+    if control < 0 { fail cae.Failed { what: "cannot open the control socket" } }
+    let stats = std.sys.Env.var("CAEDES_STATS") is .Some(_)
+    let a = App {}
+    a.read_settings()
+    for w in a.faults() {
+        std.sys.Stdio.eprintln("caedes: $w")
+    }
+    a.read_apps()
+    a.deck.home.uses = load_uses()
+    a.tick()
+    let watch = Watch.open()
+    watch.look()
+    if open is .Some(screen) {
+        a.visit(screen, cae.shell.Sys.now_ns())?
+        a.paint()?
+    }
+    a.connect()
+    a.listen()
+    a.tidy_clip()
+    cae.shell.Sys.idle()
+    let fds: Vec<i32> = std.Vec.filled(7, 0 - 1)
+    fds[CONTROL] = control
+    fds[DISK] = watch.fd
+    fds[BUS] = cae.bus.Raw.fd()
+    let ready: Vec<u8> = std.Vec.filled(7, 0u8)
+    let changed = Changed {}
+    let events: Vec<cae.Event> = []
+    let up = false
+    while !a.quit {
+        // Also sends what the last round asked for.
+        while cae.bus.Raw.next() is .Some(m) {
+            a.hear(mut m, cae.shell.Sys.now_ns())
+        }
+        try { a.paint()? } catch {
+            cae.Failed { what } => std.sys.Stdio.eprintln("caedes: $what")
+        }
+        let was_up = up
+        up = cae.Shell.shown()
+        if up && !was_up {
+            // The picture is on its way: now there is time for the slower checks.
+            a.settle()
+            if a.offline {
+                // Once for each opening. What it asks for leaves at the top of the next round.
+                a.connect()
+                continue
+            }
+        } else if was_up && !up {
+            cae.shell.Sys.idle()
+        }
+        if a.want_icons && fds[ICONS] < 0 {
+            a.want_icons = false
+            fds[ICONS] = worker(["icons"])
+        }
+        if a.want_files && fds[FILES] < 0 {
+            a.want_files = false
+            fds[FILES] = worker(["files"])
+        }
+        if fds[PICTURE] < 0 {
+            let words = a.want_picture()
+            if !words.is_empty() {
+                words.insert(0, "picture") ?? ()
+                fds[PICTURE] = worker(words)
+            }
+        }
+        if a.quit { break }
+        fds[COPY] = cae.shell.Watch.fd()
+        // Changes on disk come in bursts: wait until they stop before reading anything.
+        let due = a.clip_due()
+        let wait = if changed.any() && (due < 0 || due > 200) { 200 } else { due }
+        if cae.shell.Wl.wait(fds, mut ready, wait) < 0 {
+            fail cae.Failed { what: "cannot wait for events" }
+        }
+        let now = cae.shell.Sys.now_ns()
+        a.tick()
+        a.hear_clip()
+        if a.ear.large && !up {
+            a.ear.large = false
+            cae.shell.Sys.idle()
+        }
+        events.clear()
+        cae.Shell.events(mut events)
+        for e in events {
+            if stats && e is .Key { .. } {
+                cae.shell.Timing.begin(cae.shell.Sys.mono_ns())
+            }
+            a.event(e, now)
+        }
+        if ready[CONTROL] != 0 {
+            a.answer(control, stats, now)
+        }
+        if ready[DISK] != 0 {
+            changed.add(watch.take())
+        } else if changed.any() {
+            // Watch first: what appears after the reading is then noticed.
+            watch.look()
+            a.reload(changed)
+            changed = Changed {}
+            if !up {
+                cae.shell.Sys.idle()
+            }
+        }
+        for at in [ICONS, FILES, PICTURE] {
+            if ready[at] == 0 { continue }
+            cae.shell.Sys.worker_done(fds[at])
+            fds[at] = 0 - 1
+            match at {
+                ICONS => a.dirty = true
+                FILES => a.files_done()
+                // The screen may have been left meanwhile.
+                _ => a.previews = true
+            }
+        }
+    }
+    0
+}
+
+/// Start a short-lived process of our own.
+priv fn worker(words: Vec<str>) -> i32 needs { cae.shell.Sys } {
+    let all = std.bytes.Bytes.new()
+    for w in words {
+        all.push_str(w)
+        all.push_byte(0)
+    }
+    cae.shell.Sys.worker_start(all)
+}
+
+/// Answer the request that waits at the control socket: a word, and when it was given.
+priv fn App.answer(mut a: App, control: i32, stats: bool, now: u64) needs { World, cae.shell.Sys, cae.shell.Timing } {
+    let request: Vec<u8> = std.Vec.filled(256, 0u8)
+    let n = cae.shell.Sys.take(control, mut request)
+    let words = (std.text.from_utf8_slice(request[0..n]) ?? "").split(" ")
+    if stats && words.len() > 1 {
+        cae.shell.Timing.begin(std.text.parse_u64(words[1]) ?? 0)
+    }
+    let done = try a.request(words[0], now)
+    cae.shell.Sys.reply(match done {
+        .Err(f) => "error: ${f.what}\n"
+        .Ok(_) => if words[0] == "state" { "${a.state()}buffer=${cae.shell.Timing.front()}\n" } else { "" }
+    })
+}
+
+priv fn App.request(mut a: App, word: str, now: u64) needs { World } fails { cae.Failed } {
+    match word {
+        "toggle" => a.toggle(now)?
+        "show" => a.show(now)?
+        "hide" => a.hide(now)
+        "quit" => a.carry_out(.Quit, now)
+        "state" => {}
+        _ => {
+            let .Some(screen) = screen_of(word) else { fail cae.Failed { what: "unknown request" } }
+            a.visit(screen, now)?
+        }
+    }
+}
+
+/// Keep the clock that ranking and the calculator use.
+priv fn App.tick(mut a: App) needs { cae.shell.Sys } {
+    a.deck.home.now = cae.shell.Sys.epoch()
+    a.deck.home.offset = cae.shell.Sys.utc_offset()
+}

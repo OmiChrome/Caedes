@@ -1,0 +1,171 @@
+/// What the user can do to an item, and what a command asks the app to do about it.
+namespace cae
+
+/// Modifier keys held during a key press.
+@derive(Copy, Eq)
+pub struct Mods {
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    pub meta: bool = false
+}
+
+/// A question asked before a destructive action.
+@derive(Eq)
+pub struct Confirm {
+    pub title: str
+    pub body: str
+    /// The button that goes ahead, such as `Shut down`.
+    pub ok: str
+}
+
+/// One entry of the Actions menu. The first action is the one Enter runs.
+@derive(Eq)
+pub struct Action {
+    /// Handed back to `Command.run`.
+    pub id: str
+    pub title: str
+    pub icon: Icon = .None
+    /// Key caps, such as `Ctrl+F`. The panel matches presses against it, so it is also the binding.
+    pub keys: str = ""
+    pub danger: bool = false
+    pub confirm: Option<Confirm> = .None
+}
+
+/// Screens the app can open. Every command is built in, so this list is closed.
+@derive(Copy, Eq)
+pub enum Screen {
+    Home
+    Settings
+    Clipboard
+    Files
+    Windows
+    Emoji
+    Snippets
+}
+
+@derive(Copy, Eq)
+pub enum PowerOp {
+    ShutDown
+    Reboot
+    Suspend
+    Lock
+    LogOut
+}
+
+pub fn PowerOp.name(op: PowerOp) -> str {
+    match op {
+        .ShutDown => "shut-down"
+        .Reboot => "reboot"
+        .Suspend => "suspend"
+        .Lock => "lock"
+        .LogOut => "log-out"
+    }
+}
+
+/// A program to start. Never a shell line: each argument is passed as it stands.
+@derive(Eq)
+pub struct Launch {
+    pub argv: Vec<str>
+    pub dir: str = ""
+    /// Run it inside the user's terminal.
+    pub terminal: bool = false
+    /// The desktop entry this came from, for usage counts and activation; may be empty.
+    pub app: str = ""
+}
+
+/// What a command wants done. Commands stay pure and testable; the app carries effects out.
+@derive(Eq)
+pub enum Effect {
+    /// Nothing to do outside the command.
+    None
+    /// The view changed: ask for it again.
+    Refresh
+    /// Hide the panel.
+    Close
+    /// Go back one screen.
+    Back
+    Open(Screen)
+    Run(Launch)
+    /// Open a web address, file or folder with its default program.
+    OpenUri(str)
+    /// Put text on the clipboard and hide.
+    Copy(str)
+    /// Put text on the clipboard, hide, and paste it into the window that had the focus.
+    Paste(str)
+    /// Put a short text on the clipboard under another format, such as `text/uri-list`, and hide.
+    CopyAs { format: str, text: str }
+    /// Offer a file's bytes on the clipboard under this format and hide. `paste`: also paste it.
+    Give { format: str, path: str, paste: bool }
+    /// Work on the disk or the system that a pure command can't do itself. The app calls the
+    /// screen's own `perform` with these three, then carries out what that returns.
+    Perform { action: str, item: str, value: str }
+    Power(PowerOp)
+    /// Change one setting, by its dotted key in `config.toml`.
+    Set { key: str, value: str }
+    /// Take this shortcut from the program that has it, as the user agreed.
+    Take(str)
+    /// Replace the search text, for example to finish an alias.
+    Query(str)
+    /// A short message in the footer.
+    Say(str)
+    /// Read applications, themes and settings again.
+    Reload
+    Quit
+}
+
+/// The title of an action that returns `Effect.Paste` or a pasting `Effect.Give`. The app shows
+/// `Paste to NAME` in its place, or `Copy` where it can't paste.
+pub const USE: str = "Paste"
+
+/// What reading files takes.
+pub bundle Disk = { std.sys.Fs, std.sys.Env }
+
+/// One screen. Views come from memory or a bounded query, and are rebuilt whole at each change:
+/// doing the work again is simpler than a cache, and fast enough.
+pub trait Command {
+    fn view(c: Self, query: str) -> View;
+    /// Actions for one item, asked for only when it is selected. The first runs on Enter.
+    fn actions(c: Self, item: str) -> Vec<Action>;
+    /// The pane beside the list for the selected item. Asked for each time the selection moves.
+    fn detail(c: Self, item: str) -> Option<Detail> {
+        let _ = item.len()
+        .None
+    }
+    /// Carry out an action the user picked. Confirmation has already happened.
+    fn run(mut c: Self, action: str, item: str, query: str) -> Effect;
+}
+
+/// Whether a key press is the one an action names, such as `Ctrl+Shift+K`.
+/// `key` is the key cap's text: a capital letter, a digit, or a name such as `Enter`.
+pub fn Action.matches(a: Action, key: str, mods: Mods) -> bool {
+    if a.keys.is_empty() { return false }
+    let want = Mods {}
+    let name = ""
+    for part in a.keys.split("+") {
+        if part == "Ctrl" {
+            want.ctrl = true
+        } else if part == "Alt" {
+            want.alt = true
+        } else if part == "Shift" {
+            want.shift = true
+        } else if part == "Meta" {
+            want.meta = true
+        } else {
+            name = part.clone()
+        }
+    }
+    want == mods && name == key
+}
+
+pub fn Screen.name(s: Screen) -> str {
+    match s {
+        .Home => "home"
+        .Settings => "settings"
+        .Clipboard => "clipboard"
+        .Files => "files"
+        .Windows => "windows"
+        .Emoji => "emoji"
+        .Snippets => "snippets"
+    }
+}

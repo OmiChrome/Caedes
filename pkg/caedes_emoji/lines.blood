@@ -1,0 +1,150 @@
+/// Walks the table as it stands. Nothing here copies more than what is shown.
+namespace cae.emoji
+
+@derive(Copy, Eq)
+enum Kind { Group, Subgroup, Emoji }
+
+/// One line, as places in the table.
+@derive(Copy)
+struct Line {
+    kind: Kind
+    start: u64
+    end: u64
+}
+
+/// Hands out the table's lines one by one.
+@derive(Copy)
+struct Lines {
+    at: u64 = 0
+}
+
+fn Lines.next(mut l: Lines) -> Option<Line> {
+    if l.at >= TABLE.len() {
+        return .None
+    }
+    let line = line_at(l.at)
+    l.at = line.end + 1
+    .Some(line)
+}
+
+fn line_at(start: u64) -> Line {
+    let kind: Kind = match TABLE.byte(start) {
+        '#' => .Group
+        '=' => .Subgroup
+        _ => .Emoji
+    }
+    Line { kind, start, end: TABLE.find_from("\n", start) ?? TABLE.len() }
+}
+
+/// The line of an item id, `emoji:CHARS`.
+fn find_line(item: str) -> Option<Line> {
+    if !item.starts_with(PREFIX) {
+        return .None
+    }
+    let lines = Lines {}
+    while lines.next() is .Some(line) {
+        if line.kind == .Emoji && line.chars(TABLE) == item[PREFIX.len()..item.len()] {
+            return .Some(line)
+        }
+    }
+    .None
+}
+
+/// The line of an emoji that is all of `query`, in any skin tone and with or without the characters that ask
+/// for colour or for none.
+fn find_chars(query: str) -> Option<Line> {
+    let bare = ""
+    for c in query.trim().chars() {
+        if c != WIDE && c != 0xfe0e && !(c >= 0x1f3fb && c <= 0x1f3ff) {
+            bare.push_scalar(c)
+        }
+    }
+    if std.bytes.is_ascii(bare) {
+        return .None
+    }
+    let lines = Lines {}
+    while lines.next() is .Some(line) {
+        if line.kind == .Emoji && is_bare(line.chars(TABLE), bare) {
+            return .Some(line)
+        }
+    }
+    .None
+}
+
+/// Whether `chars` is `bare` once `WIDE` is left out.
+priv fn is_bare(chars: str, bare: str) -> bool {
+    let (i, k) = (0u64, 0u64)
+    while i < chars.len() {
+        let d = chars.decode_char(i)
+        i += d.len
+        if d.c == WIDE {
+            continue
+        }
+        if k >= bare.len() || bare.decode_char(k).c != d.c {
+            return false
+        }
+        k += d.len
+    }
+    k == bare.len()
+}
+
+/// All but the first letter. This and the next two lend from the table they are given, which is always `TABLE`:
+/// Blood does not let a function lend a constant.
+fn Line.text(l: Line, t: str) -> view str from { t } { t[l.start + 1..l.end] }
+
+/// The end of what stands before the first `|`.
+fn Line.chars_end(l: Line) -> u64 { TABLE.find_from("|", l.start) ?? l.end }
+
+/// The plain emoji.
+fn Line.chars(l: Line, t: str) -> view str from { t } { t[l.start + 1..l.chars_end()] }
+
+fn Line.name(l: Line, t: str) -> view str from { t } { t[l.chars_end() + 1..l.name_end()] }
+
+fn Line.name_end(l: Line) -> u64 { std.num.min(TABLE.find_from("|", l.chars_end() + 1) ?? l.end, l.end) }
+
+/// 0: takes no skin tone. 1: after the first character. 2: after the first and the last, for two people.
+fn Line.rule(l: Line) -> u8 { TABLE.byte(l.start) - '0' }
+
+/// The emoji in this skin tone, exactly as `emoji-test.txt` spells it.
+fn Line.toned(l: Line, tone: u32) -> str {
+    let plain = l.chars(TABLE)
+    if tone == 0 || l.rule() == 0 {
+        return plain.to_owned()
+    }
+    let last: u64 = 0
+    let at: u64 = 0
+    while at < plain.len() {
+        let d = plain.decode_char(at)
+        if d.c != WIDE {
+            last = at
+        }
+        at += d.len
+    }
+    let out = ""
+    let marked = false
+    at = 0
+    while at < plain.len() {
+        let d = plain.decode_char(at)
+        // The tone already asks for colour, so it takes the place of the character that does.
+        if !(marked && d.c == WIDE) {
+            out.push_scalar(d.c)
+        }
+        marked = at == 0 || (at == last && l.rule() == 2)
+        if marked {
+            out.push_scalar(0x1f3fa + tone)
+        }
+        at += d.len
+    }
+    out
+}
+
+/// Asks for the coloured form of a character.
+const WIDE: u32 = 0xfe0f
+
+fn Line.item(l: Line, tone: u32) -> cae.Item {
+    cae.Item {
+        id: "$PREFIX${l.chars(TABLE)}"
+        title: l.name(TABLE).to_owned()
+        icon: .Text(l.toned(tone))
+    }
+}

@@ -1,0 +1,15 @@
+/// What Caedes asks of the desktop: the global shortcut, the tray icon, starting at login, power
+/// actions, open windows and virtual desktops. Over D-Bus, and for windows over Wayland.
+Package {
+    name: "caedes_desktop"
+    deps: [Dep { name: "caedes_core" }, Dep { name: "caedes_search" }]
+    ffi: Ffi {
+        symbols: ["cae_bus_*", "cae_tray_*", "cae_win_*"]
+        linux: Link {
+            c_sources: ["bus.c", "tray.c", "windows.c", "protocols/plasma-window-management.c"]
+            include_dirs: ["."]
+            c_flags: ["-std=gnu17", "-O2", "-Wall", "-Wextra"]
+            libs: ["systemd", "wayland-client"]
+        }
+    }
+}

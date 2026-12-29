@@ -1,0 +1,52 @@
+/// A compositor in memory, for tests of this package and of the app.
+namespace cae.windows
+
+/// What the fake is told and asked.
+pub service Desk {
+    /// The windows it has from now on.
+    fn open(all: Vec<Window>);
+    /// Every call from now on fails with this message; empty makes them work again.
+    fn break_with(what: str);
+    /// What was asked, oldest first: `focus UUID`, `close UUID` or `send UUID SPACE`.
+    fn asked() -> Vec<str>;
+}
+
+priv struct Memory {
+    priv all: Vec<Window>
+    priv log: Vec<str>
+    priv broken: str
+}
+
+/// A closed window goes at once.
+pub layer Raw.Fake: Raw, Desk {
+    let state: std.sync.Mutex<Memory> = std.sync.Mutex.new(Memory { all: [], log: [], broken: "" })
+
+    fn list() -> Vec<Window> fails { cae.Failed } {
+        let (all, broken) = state.with { mut s => (s.all.clone(), s.broken.clone()) }
+        if !broken.is_empty() {
+            fail cae.Failed { what: broken }
+        }
+        all
+    }
+    fn act(uuid: str, what: i32, space: str) fails { cae.Failed } {
+        let broken = state.with { mut s =>
+            s.log.push(if what == FOCUS { "focus $uuid" } else if what == CLOSE { "close $uuid" } else { "send $uuid $space" })
+            if what == CLOSE && s.broken.is_empty() {
+                s.all.retain({ w => w.uuid != uuid })
+            }
+            s.broken.clone()
+        }
+        if !broken.is_empty() {
+            fail cae.Failed { what: broken }
+        }
+    }
+    fn open(all: Vec<Window>) {
+        state.with { mut s => s.all = all.clone() }
+    }
+    fn break_with(what: str) {
+        state.with { mut s => s.broken = what.clone() }
+    }
+    fn asked() -> Vec<str> {
+        state.with { mut s => std.mem.replace(mut s.log, []) }
+    }
+}

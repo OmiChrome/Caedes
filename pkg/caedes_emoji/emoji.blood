@@ -1,0 +1,236 @@
+/// The emoji picker. What finds an emoji and how well follows src/server/src/services/glyph-service and
+/// src/lib/glyph by the Vicinae contributors, GPL-3.0; the matching is our own.
+namespace cae.emoji
+
+const PREFIX: str = "emoji:"
+/// Emoji shown of `Most used` and of each of the nine groups when nothing is typed: together `cae.MAX_ITEMS`.
+const EACH: u64 = 40
+
+pub struct Emoji {
+    /// How often each emoji was used, by its plain form.
+    priv used: Map<str, cae.Use>
+    priv tone: u32
+}
+
+/// `uses` may hold other things too: only ids `emoji:CHARS` count. `tone` is 0 for plain yellow, or 1 to 5
+/// for Unicode's skin tones from light to dark.
+pub fn Emoji.new(uses: Vec<cae.Use>, tone: u32) -> Emoji {
+    let used: Map<str, cae.Use> = Map.new()
+    for u in uses {
+        if u.id.starts_with(PREFIX) {
+            used.insert(u.id[PREFIX.len()..u.id.len()].clone(), u.clone())
+        }
+    }
+    Emoji { used, tone: if tone > 5 { 0 } else { tone } }
+}
+
+pub impl cae.Command for Emoji {
+    fn view(c: Emoji, query: str) -> cae.View {
+        let words = words_of(query)
+        let alone = find_chars(query)
+        cae.View {
+            status: "Emoji"
+            placeholder: "Search emoji..."
+            columns: 10
+            sections: if alone is .Some(line) {
+                [cae.Section { title: "Results", note: "1", items: [line.item(c.tone)] }]
+            } else if words.is_empty() {
+                c.all()
+            } else {
+                c.find(words, flat(query))
+            }
+        }
+    }
+
+    fn actions(c: Emoji, item: str) -> Vec<cae.Action> {
+        let .Some(line) = find_line(item) else { return [] }
+        let out = [
+            cae.Action { id: "use", title: cae.USE, icon: .Line("smile") }
+            cae.Action { id: "copy", title: "Copy", icon: .Line("copy"), keys: "Ctrl+Enter" }
+            cae.Action { id: "name", title: "Copy name", icon: .Line("text"), keys: "Ctrl+Shift+C" }
+        ].to_vec()
+        if line.rule() != 0 {
+            for n in 0..TONES.len() {
+                if n.to_u32() != c.tone {
+                    out.push(cae.Action { id: "tone:$n", title: TONES[n], icon: .Text(line.toned(n.to_u32())) })
+                }
+            }
+        }
+        out
+    }
+
+    fn run(mut c: Emoji, action: str, item: str, query: str) -> cae.Effect {
+        let _ = query.len()
+        for n in 0..TONES.len() {
+            if action == "tone:$n" {
+                c.tone = n.to_u32()
+                return .Set { key: "emoji.tone", value: "$n" }
+            }
+        }
+        let .Some(line) = find_line(item) else { return .None }
+        match action {
+            "use" => .Paste(line.toned(c.tone))
+            "copy" => .Copy(line.toned(c.tone))
+            "name" => .Copy(line.name(TABLE).to_owned())
+            _ => .None
+        }
+    }
+}
+
+/// By number, as in the setting `emoji.tone`.
+const TONES: [str; 6] = [
+    "Plain yellow", "Light skin tone", "Medium-light skin tone", "Medium skin tone", "Medium-dark skin tone",
+    "Dark skin tone",
+]
+
+@derive(Copy)
+priv struct Hit {
+    line: Line
+    score: i32
+}
+
+/// The first of each group, after those used most.
+priv fn Emoji.all(c: Emoji) -> Vec<cae.Section> {
+    let often: Vec<(Line, cae.Use)> = []
+    let lines = Lines {}
+    while !c.used.is_empty() && lines.next() is .Some(line) {
+        if line.kind == .Emoji && (try c.used.get_str(line.chars(TABLE))) is .Ok(u) {
+            often.push((line, u.clone()))
+        }
+    }
+    often.sort_by { (a: (Line, cae.Use), b: (Line, cae.Use)) -> Ordering =>
+        if a.1.count != b.1.count { b.1.count.cmp(a.1.count) } else { b.1.last.cmp(a.1.last) }
+    }
+    often.truncate(EACH)
+    let out: Vec<cae.Section> = [cae.Section { title: "Most used", items: [o.0.item(c.tone) for o in often] }]
+    let counts: Vec<u64> = [0]
+    lines = Lines {}
+    while lines.next() is .Some(line) {
+        let last = out.len() - 1
+        if line.kind == .Group {
+            out.push(cae.Section { title: line.text(TABLE).to_owned(), items: [] })
+            counts.push(0)
+        } else if line.kind == .Emoji {
+            counts[last] += 1
+            // An id may stand in one place only, or the selection would jump between them.
+            if out[last].items.len() < EACH && !often.any({ o => o.0.start == line.start }) {
+                out[last].items.push(line.item(c.tone))
+            }
+        }
+    }
+    for i in 1..out.len() {
+        if out[i].items.len() == EACH {
+            out[i].note = "$EACH of ${counts[i]}. Type ${first_word(out[i].title)} to see all"
+        }
+    }
+    if often.is_empty() {
+        let _ = try out.remove(0)
+    }
+    out
+}
+
+/// `smileys` for `Smileys & Emotion`.
+priv fn first_word(title: str) -> str {
+    title[0..title.find(" ") ?? title.len()].lower()
+}
+
+/// The matches in one section, best first. Between equals the table's order counts.
+priv fn Emoji.find(c: Emoji, words: Vec<cae.search.Word>, typed: str) -> Vec<cae.Section> {
+    let hits = c.hits(words, typed, false)
+    if hits.is_empty() {
+        hits = c.hits(words, typed, true)
+    }
+    if hits.is_empty() {
+        return []
+    }
+    hits.sort_by { (a: Hit, b: Hit) -> Ordering => if a.score != b.score { b.score.cmp(a.score) } else { a.line.start.cmp(b.line.start) } }
+    let note = "${hits.len()}"
+    hits.truncate(cae.MAX_ITEMS)
+    [cae.Section { title: "Results", note, items: [h.line.item(c.tone) for h in hits] }]
+}
+
+/// Every emoji that fits all words: by its name, or for less by a keyword or the name of its group.
+/// `loose` also takes abbreviations and typing slips of the name.
+priv fn Emoji.hits(c: Emoji, words: Vec<cae.search.Word>, typed: str, loose: bool) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    let table: [u8] = TABLE
+    let plain: Vec<cae.search.Word> = [w.plain() for w in words]
+    let group = Vec.filled(words.len(), 0i32)
+    let subgroup = Vec.filled(words.len(), 0i32)
+    let lines = Lines {}
+    while lines.next() is .Some(line) {
+        let sum: i32 = 0
+        let from = if line.kind == .Emoji { line.chars_end() + 1 } else { line.start + 1 }
+        let to = if line.kind == .Emoji { line.name_end() } else { line.end }
+        for i in 0..words.len() {
+            let w: view cae.search.Word = plain[i]
+            let g = cae.search.grade(if loose { words[i] } else { plain[i] }, table, from, to)
+            if line.kind != .Emoji {
+                let fits = if g >= cae.search.WORD { g / 2 } else { 0 }
+                if line.kind == .Group {
+                    // A group's first word shows all of it, before what has the word for a keyword.
+                    group[i] = if first_word(line.text(TABLE)) == std.text.from_utf8_lossy(w.text) { 790 } else { fits }
+                } else {
+                    subgroup[i] = fits
+                }
+                continue
+            }
+            // Two letters from inside a word say nothing.
+            if g == cae.search.INSIDE && w.text.len() < 3 {
+                g = 0
+            }
+            if g < cae.search.WORD {
+                let k = cae.search.grade(w, table, to, line.end)
+                g = std.num.max(g, if k >= cae.search.WORD { 700 + k % 100 } else if k > 0 && w.text.len() > 2 { 300 } else { 0 })
+                g = std.num.max(g, std.num.max(group[i], subgroup[i]))
+            }
+            if g == 0 {
+                sum = 0
+                break
+            }
+            sum += g
+        }
+        if sum == 0 {
+            continue
+        }
+        let score = sum / words.len().to_i32()
+        let name = line.name(TABLE)
+        if name.starts_with(typed) {
+            score += 20
+        }
+        // The whole name comes before all else, whatever signs stand between its words.
+        if name.len() >= typed.len() && name.len() <= typed.len() + 8 && flat(name) == typed {
+            score += 1000
+        }
+        if (try c.used.get_str(line.chars(TABLE))) is .Ok(u) {
+            // Little enough that no use lifts a keyword over a name.
+            score += std.num.min(u.count, 9).to_i32()
+        }
+        out.push(Hit { line, score })
+    }
+    out
+}
+
+/// Most words looked for: a longer query is no emoji's name, and each costs a walk through the table.
+const MAX_WORDS: u64 = 6
+
+/// The words to look for, each once.
+priv fn words_of(query: str) -> Vec<cae.search.Word> {
+    let out: Vec<cae.search.Word> = []
+    let seen: Set<str> = Set.new()
+    for word in flat(query).split(" ") {
+        if out.len() < MAX_WORDS && seen.insert(word.clone()) && cae.search.Word.new(word) is .Some(w) {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+/// Without accents and capitals, and without what ties words together, as in `:thumbs_up:`.
+priv fn flat(text: str) -> str {
+    let out = cae.search.needle(text.replace("’", "'"))
+    for sign in [":", "_", ","] {
+        out = out.replace(sign, " ")
+    }
+    std.text.join(out.split_whitespace(), " ")
+}

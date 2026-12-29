@@ -1,0 +1,75 @@
+/// Cases marked `ref` are from src/lib/xdgpp/tests by the Vicinae contributors, GPL-3.0.
+namespace cae.apps
+
+/// The first application in a file made of these lines after the group heading.
+priv fn read(body: str, langs: Vec<str>) -> Option<App> {
+    let text = "[Desktop Entry]\n$body"
+    if parse(text, "x.desktop", "/apps/x.desktop", langs, ["KDE"]) is .Some(p) { .Some(p.app.clone()) } else { .None }
+}
+
+/// The arguments that an `Exec` line, as written in a file, comes to.
+priv fn args(exec: str) -> Vec<str> {
+    if read("Name=MyFile\nIcon=/i.png\nExec=$exec\n", []) is .Some(a) {
+        (launch(a, "") ?? cae.Launch { argv: [] }).argv.clone()
+    } else {
+        []
+    }
+}
+
+test "ref: files that are not usable applications" {
+    assert read("Icon=Stuff\nExec=some-exec", []) is .None
+    assert read("Name: MyName\nComment=c\nExec=x", []) is .None
+    assert read("Name=Only a name", []) is .None
+    assert read("Name=Blank\nExec=  \"\" %u", []) is .None
+    assert read("Name=A link\nType=Link\nURL=https://example.com\nExec=x", []) is .None
+    assert parse("", "x", "/x", [], []) is .None
+    assert parse("Name=Test\nExec=x", "x", "/x", [], []) is .None
+    assert parse("[Other]\nName=Test\nExec=x", "x", "/x", [], []) is .None
+}
+
+test "ref: command lines" {
+    assert args("program test --flag true --other-flag false") == ["program", "test", "--flag", "true", "--other-flag", "false"]
+    assert args("\"program test --flag\"") == ["program test --flag"]
+    assert args("program --name \"This is \\\\\"quoted\\\\\"\"") == ["program", "--name", "This is \"quoted\""]
+    assert args("program \"\"\"this is\"\" quoted\"\"\"") == ["program", "this is quoted"]
+    assert args("program \"\\\\\\\\hello\\\\\\\\\"") == ["program", "\\hello\\"]
+    // The reference drops an empty argument; the specification keeps it.
+    assert args("program \"\"\"\"\"\" true_arg") == ["program", "", "true_arg"]
+    assert args("a  b   c   d   e    f      g   ") == ["a", "b", "c", "d", "e", "f", "g"]
+    assert args("firefox %%u %%%% 100%%") == ["firefox", "%u", "%%", "100%"]
+    assert args("firefox %u") == ["firefox"]
+    assert args("firefox %F %U %f --private-window") == ["firefox", "--private-window"]
+    assert args("firefox %i") == ["firefox", "--icon", "/i.png"]
+    assert args("firefox --name %c") == ["firefox", "--name", "MyFile"]
+    assert args("app --url=%u --name=%c --private-window") == ["app", "--url=", "--name=MyFile", "--private-window"]
+    assert args("firefox %d %D %n --private-window %v %m") == ["firefox", "--private-window"]
+}
+
+test "names and icons can't carry control characters or paths" {
+    let a = read("Name=Two\\nlines\\tand \u{7f}more\nIcon=../../etc/passwd\nExec=x", []) ?? return assert false
+    assert a.name == "Two lines and  more"
+    assert a.icon == ""
+    assert icon_name("firefox.png") == "firefox"
+    assert icon_name("org.example.App.svg") == "org.example.App"
+    assert icon_name("/opt/a b.png") == "/opt/a b.png"
+    assert icon_name("a\tb") == ""
+    assert icon_name("..") == ""
+}
+
+test "random bytes never trap" (seed: u64) {
+    let pool = std.bytes.of_str("[]=\\;%\"' \n\n\tDesktop EntryName=xExec=y[fr]#")
+    let r = seed + 1
+    let read: u64 = 0
+    for _k in 0..300 {
+        let text = std.bytes.of_str("[Desktop Entry]\nName=a\nExec=")
+        for _i in 0..60 {
+            r = (r * 48271) % 2147483647
+            text.push(if r % 11 == 0 { (r / 11 % 256).to_u8() } else { pool[r / 11 % pool.len()] })
+        }
+        if parse(text, "x", "/x", ["fr"], ["KDE"]) is .Some(p) {
+            assert !(launch(p.app, "")?).argv.is_empty()
+            read += 1
+        }
+    }
+    assert read > 0
+}

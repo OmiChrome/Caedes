@@ -1,0 +1,412 @@
+/// Lays a `cae.View` out as a draw list. Sizes come from the theme in design units and become real
+/// pixels here, so nothing is drawn on a fraction of a pixel.
+namespace cae.render
+
+/// The open Actions menu.
+pub struct Menu {
+    pub title: str
+    pub actions: Vec<cae.Action>
+}
+
+/// What the user is doing with a view, apart from the view itself.
+pub struct Ui {
+    pub query: str = ""
+    pub at: u64 = 0
+    /// How far the list is scrolled, in design units.
+    pub scroll: i32 = 0
+    /// Title of what Enter does, or empty.
+    pub primary: str = ""
+    pub menu: Option<Menu> = .None
+    pub menu_at: u64 = 0
+    pub ask: Option<cae.Confirm> = .None
+    /// A short message that replaces the status until the next key.
+    pub said: str = ""
+    /// Only the search bar.
+    pub compact: bool = false
+    pub text_percent: i32 = 100
+}
+
+/// Where application icons sit in the picture file.
+pub service Icons {
+    /// Byte offset of a square icon of `size` real pixels, or `.None` if it is not ready.
+    fn find(name: str, size: i32) -> Option<u64>;
+}
+
+/// Where a heading, an item or a form's row lies, from the top of what scrolls.
+@derive(Copy)
+priv struct Spot {
+    heading: bool = false
+    /// Counted across sections. For a heading, that of its first item.
+    at: u64
+    section: u64 = 0
+    item: u64 = 0
+    column: i32 = 0
+    y: i32
+    h: i32
+}
+
+priv fn spots(m: cae.Metrics, v: cae.View) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let at: u64 = 0
+    if v.form is .Some(f) {
+        let y = FORM_TOP
+        for r in f.rows {
+            let h = form_row_height(r)
+            out.push(Spot { at, y, h })
+            at += 1
+            y += h
+        }
+        return out
+    }
+    let columns = std.num.max(v.columns, 1)
+    let y: i32 = 0
+    for i in 0..v.sections.len() {
+        let s: view cae.Section = v.sections[i]
+        let n = s.items.len()
+        if n > 0 && !s.title.is_empty() {
+            out.push(Spot { heading: true, at, section: i, y, h: m.section })
+            y += m.section
+        }
+        for k in 0..n {
+            let column = k % columns
+            let h = row_height(m, v, s.items[k])
+            out.push(Spot { at, section: i, item: k, column: column.to_i32(), y, h })
+            at += 1
+            if column + 1 == columns || k + 1 == n {
+                y += h
+            }
+        }
+    }
+    out
+}
+
+priv fn row_height(m: cae.Metrics, v: cae.View, it: cae.Item) -> i32 {
+    if it.hero is .Some(_) {
+        124
+    } else if v.columns > 0 {
+        70
+    } else if v.detail is .Some(_) {
+        32
+    } else {
+        m.row
+    }
+}
+
+/// Height of the area that scrolls.
+priv fn room(m: cae.Metrics, v: cae.View) -> i32 {
+    if v.form is .Some(_) { return m.height }
+    let note = if v.note.is_empty() { 0 } else { 30 }
+    m.height - m.header - 1 - m.footer - note
+}
+
+/// Empty space under the last row.
+priv fn margin(v: cae.View) -> i32 {
+    if v.form is .Some(_) { 24 } else { 6 }
+}
+
+/// The scroll that shows item or row `at`, changing `scroll` as little as possible. A section's first
+/// item brings its heading along.
+pub fn scroll_to(m: cae.Metrics, v: cae.View, at: u64, scroll: i32) -> i32 {
+    let out = scroll
+    let all = spots(m, v)
+    for i in 0..all.len() {
+        let s = all[i]
+        if s.heading || s.at != at { continue }
+        let first = if i > 0 && all[i - 1].heading { all[i - 1].y } else { s.y }
+        let top = if v.form is .Some(_) { first - FORM_TOP } else { first }
+        out = std.num.min(std.num.max(out, s.y + s.h + margin(v) - room(m, v)), top)
+    }
+    clamp_scroll(m, v, out)
+}
+
+pub fn clamp_scroll(m: cae.Metrics, v: cae.View, scroll: i32) -> i32 {
+    let all = spots(m, v)
+    if all.is_empty() { return 0 }
+    let last = all[all.len() - 1]
+    let most = std.num.max(last.y + last.h + margin(v) - room(m, v), 0)
+    std.num.clamp(scroll, 0, most)
+}
+
+/// Draw everything. `frame` is reused between calls so that its buffers are too.
+pub fn draw(mut frame: cae.Frame, v: cae.View, ui: Ui, t: cae.Theme, scale: i32) needs { cae.Shell, Icons } {
+    let f = std.mem.replace(mut frame, cae.Frame {})
+    f.clear()
+    let m = t.metrics
+    let height = if ui.compact { m.header } else { m.height }
+    let p = Pen { f: move f, scale, percent: ui.text_percent, c: t.colors, m }
+    p.f.width = px(p, m.width)
+    p.f.height = px(p, height)
+    fill(mut p, 0, 0, m.width, height, m.radius, p.c.background)
+    hit(mut p, 0, 0, m.width, height, .Panel)
+    if v.form is .Some(form) {
+        draw_form(mut p, v, form, ui)
+    } else {
+        header(mut p, v, ui)
+        if !ui.compact {
+            fill(mut p, 0, m.header, m.width, 0, 0, p.c.separator)
+            list(mut p, v, ui)
+            footer(mut p, v, ui)
+        }
+    }
+    if ui.menu is .Some(menu) {
+        draw_menu(mut p, menu, ui.menu_at)
+    }
+    if ui.ask is .Some(ask) {
+        dialog(mut p, ask)
+    }
+    stroke(mut p, 0, 0, m.width, height, m.radius, 1, p.c.border)
+    let Pen { f: done, .. } = move p
+    frame = move done
+}
+
+priv fn header(mut p: Pen, v: cae.View, ui: Ui) needs { cae.Shell } {
+    let cy = p.m.header / 2
+    let x: i32 = 22
+    if v.back {
+        fill(mut p, 16, cy - 15, 30, 30, 6, p.c.keycap)
+        glyph_at(mut p, "back", 31, cy, 18, p.c.text)
+        hit(mut p, 16, cy - 15, 30, 30, .Back)
+        x = 60
+    }
+    let right = p.m.width - 22
+    let i = v.chips.len()
+    while i > 0 {
+        i -= 1
+        let on = i == v.chip
+        let st = Style { size: p.m.text_small, color: if on { p.c.on_selection } else { p.c.muted } }
+        let w = width(p, v.chips[i], st) + 20
+        fill(mut p, right - w, cy - 14, w, 28, 6, if on { p.c.selection } else { p.c.chip })
+        text(mut p, v.chips[i], right - w + 10, cy, 0, st)
+        hit(mut p, right - w, cy - 14, w, 28, .Chip { at: i })
+        right -= w + 4
+    }
+    let most = right - x - 8
+    let st = Style { size: p.m.text_input, color: p.c.text }
+    if ui.query.is_empty() {
+        text(mut p, v.placeholder, x, cy, most, Style { color: p.c.muted, ..st })
+        fill(mut p, x - 2, cy - 11, 0, 22, 0, p.c.accent_edge)
+        return
+    }
+    let w = width(p, ui.query, st)
+    // Keep the end in sight when the text is longer than the field.
+    let left = x - std.num.max(w - most, 0)
+    clip(mut p, x - 3, 0, most + 6, p.m.header)
+    text(mut p, ui.query, left, cy, 0, st)
+    fill(mut p, left + w + 1, cy - 11, 0, 22, 0, p.c.accent_edge)
+    unclip(mut p)
+}
+
+priv fn footer(mut p: Pen, v: cae.View, ui: Ui) needs { cae.Shell } {
+    let y = p.m.height - p.m.footer
+    let cy = y + p.m.footer / 2 + 1
+    // Rounded below only: the square part covers the upper corners.
+    fill(mut p, 0, y, p.m.width, p.m.footer, p.m.radius, p.c.footer)
+    fill(mut p, 0, y, p.m.width, p.m.radius, 0, p.c.footer)
+    fill(mut p, 0, y, p.m.width, 0, 0, p.c.separator)
+    brand(mut p, 24, cy, 18, p.c.footer)
+    let st = Style { size: p.m.text_body, color: p.c.muted }
+    let x = p.m.width - p.m.pad
+    if !ui.primary.is_empty() {
+        let end = caps(mut p, "Ctrl+B", x, cy) - 8
+        let left = right_text(mut p, "Actions", end, cy, Style { color: cae.blend(p.c.text, p.c.muted, 500), ..st })
+        hit(mut p, left - 4, y, x - left + 8, p.m.footer, .ActionsButton)
+        let bar = left - 17
+        fill(mut p, bar, cy - 7, 0, 14, 0, p.c.border)
+        let strong = Style { face: MEDIUM, color: p.c.text, ..st }
+        end = caps(mut p, "Enter", bar - 16, cy) - 8
+        let w = std.num.min(width(p, ui.primary, strong), 260)
+        text(mut p, ui.primary, end - w, cy, w, strong)
+        x = end - w - 4
+        hit(mut p, x, y, bar - x, p.m.footer, .Primary)
+    }
+    text(mut p, if ui.said.is_empty() { v.status } else { ui.said }, 40, cy, x - 60, st)
+}
+
+/// The rows of a list or the cells of a grid.
+priv fn list(mut p: Pen, v: cae.View, ui: Ui) needs { cae.Shell, Icons } {
+    let top = p.m.header + 1
+    let bottom = top + room(p.m, v)
+    let split = v.detail is .Some(_)
+    let wide = if split { p.m.split } else { p.m.width }
+    clip(mut p, 0, top, wide, bottom - top)
+    for s in spots(p.m, v) {
+        let y = top - ui.scroll + s.y
+        if y + s.h <= top || y >= bottom { continue }
+        let section: view cae.Section = v.sections[s.section]
+        if s.heading {
+            heading(mut p, section, y, wide - p.m.pad)
+            continue
+        }
+        let on = s.at == ui.at
+        let x: i32 = 0
+        let w = wide
+        if v.columns > 0 {
+            let each = (p.m.width - 2 * p.m.pad + 8) / v.columns.to_i32()
+            x = p.m.pad + s.column * each
+            w = each - 8
+            cell(mut p, section.items[s.item].icon, x, y, w, on)
+        } else {
+            row(mut p, section.items[s.item], y, s.h, wide, on, split)
+        }
+        // A row that is scrolled halfway out must not take clicks meant for the header or the footer.
+        let from = std.num.max(y, top)
+        hit(mut p, x, from, w, std.num.min(y + s.h, bottom) - from, .Item { at: s.at })
+    }
+    unclip(mut p)
+    let quiet = Style { size: p.m.text_title, color: p.c.muted }
+    if v.count() == 0 {
+        centred(mut p, "Nothing found", wide / 2, (top + bottom) / 2, 0, quiet)
+    }
+    text(mut p, v.note, p.m.pad, bottom + 11, wide - 40, Style { size: p.m.text_small, ..quiet })
+    if v.detail is .Some(d) {
+        detail(mut p, d, top)
+    }
+}
+
+priv fn heading(mut p: Pen, s: cae.Section, y: i32, right: i32) needs { cae.Shell } {
+    let st = Style { size: p.m.text_small, color: p.c.muted }
+    text(mut p, s.title, p.m.pad, y + 19, right - p.m.pad - 20, Style { face: MEDIUM, ..st })
+    let _ = right_text(mut p, s.note, right, y + 19, st)
+}
+
+priv fn cell(mut p: Pen, i: cae.Icon, x: i32, y: i32, w: i32, on: bool) needs { cae.Shell, Icons } {
+    fill(mut p, x, y, w, 62, 6, if on { p.c.selection } else { p.c.surface })
+    if on {
+        stroke(mut p, x, y, w, 62, 6, 2, p.c.accent_edge)
+    }
+    icon(mut p, i, x + w / 2, y + 31, 28, p.c.text)
+}
+
+priv fn row(mut p: Pen, it: cae.Item, y: i32, h: i32, wide: i32, on: bool, split: bool) needs { cae.Shell, Icons } {
+    if on {
+        select(mut p, p.m.inset, y, wide - 2 * p.m.inset, h)
+    }
+    if it.hero is .Some(hero) {
+        draw_hero(mut p, hero, y, wide)
+        return
+    }
+    let cy = y + h / 2
+    let strong = if on { p.c.on_selection } else { p.c.text }
+    let quiet = if on { p.c.on_selection_muted } else { p.c.muted }
+    icon(mut p, it.icon, if split { 26 } else { 32 }, cy, if split { 16 } else { p.m.line_icon }, strong)
+    let x = if split { 46 } else { 56 }
+    let right = wide - p.m.pad
+    if !it.kind.is_empty() {
+        right = right_text(mut p, it.kind, right, cy, Style { size: p.m.text_small, color: quiet }) - 16
+    }
+    if !it.alias.is_empty() {
+        // Aliases line up in a column of their own, whatever the text at the right.
+        let edge = if split { right } else { std.num.min(right, wide - 110) }
+        right = caps(mut p, it.alias, edge, cy) - 12
+    }
+    let st = Style { size: if split { p.m.text_body } else { p.m.text_title }, face: MEDIUM, color: strong }
+    marked(mut p, it.title, x, cy, right - x, st, it.marks, if on { p.c.mark_on_selection } else { p.c.mark })
+    let after = x + width(p, it.title, st) + 12
+    if right - after > 30 {
+        text(mut p, it.subtitle, after, cy, right - after, Style { size: p.m.text_body, color: quiet })
+    }
+}
+
+/// The calculator card: question, arrow, answer. Long numbers shrink rather than lose digits.
+priv fn draw_hero(mut p: Pen, h: cae.Hero, y: i32, wide: i32) needs { cae.Shell } {
+    let half = wide / 2 - 50
+    let side = p.m.inset + 10 + half / 2
+    glyph_at(mut p, "arrow", wide / 2, y + 62, 22, p.c.on_selection)
+    for (s, under, cx) in [(h.from.clone(), h.from_note.clone(), side), (h.to.clone(), h.to_note.clone(), wide - side)] {
+        let st = Style { size: 26, face: BOLD, color: p.c.on_selection }
+        while st.size > 13 && width(p, s, st) > half {
+            st.size -= 1
+        }
+        centred(mut p, s, cx, y + 52, half, st)
+        centred(mut p, under, cx, y + 82, half, Style { size: p.m.text_body, color: p.c.on_selection_muted })
+    }
+}
+
+/// Where the preview picture goes, in real pixels. A prepared picture has exactly this size.
+pub fn pane(m: cae.Metrics, scale: i32) -> cae.Rect {
+    let x = (m.split + 19) * scale / 120
+    let y = (m.header + 15) * scale / 120
+    let w = (m.width - 19) * scale / 120 - x
+    let h = (m.height - m.footer - 40) * scale / 120 - y
+    // The rasteriser draws no wider ones.
+    let wide = std.num.min(w, 1024)
+    cae.Rect { x: x + (w - wide) / 2, y, w: wide, h: std.num.min(h, 2048) }
+}
+
+priv fn detail(mut p: Pen, d: cae.Detail, top: i32) needs { cae.Shell } {
+    let x = p.m.split
+    let bottom = p.m.height - p.m.footer
+    fill(mut p, x - 1, top, 0, bottom - top, 0, p.c.separator)
+    if !d.image.is_empty() {
+        let r = pane(p.m, p.scale)
+        p.f.ops.push(cae.Op { kind: cae.OP_IMAGE, x: r.x, y: r.y, w: r.w, h: r.h, a: 1 })
+    }
+    let st = Style { size: p.m.text_title, color: p.c.text }
+    lines(mut p, wrap(p, d.text, p.m.width - x - 38, st, 14), x + 19, top + 28, 22, p.m.width - x - 38, st)
+    let quiet = Style { size: p.m.text_small, color: p.c.muted }
+    let fx = x + 15
+    for fact in d.facts {
+        text(mut p, fact, fx, bottom - 21, p.m.width - fx - 10, quiet)
+        fx += width(p, fact, quiet) + 14
+    }
+}
+
+priv fn draw_menu(mut p: Pen, menu: Menu, selected: u64) needs { cae.Shell, Icons } {
+    let w: i32 = 314
+    let at = selected.to_i32()
+    let shown = std.num.min(menu.actions.len().to_i32(), 10)
+    let first = std.num.max(at - shown + 1, 0)
+    let h = 34 + shown * 34 + 6
+    let x = p.m.width - 12 - w
+    let y = p.m.height - p.m.footer - 9 - h
+    hit(mut p, 0, 0, p.m.width, p.m.height, .Cancel)
+    card(mut p, x, y, w, h)
+    text(mut p, menu.title, x + 17, y + 20, w - 34, Style { size: p.m.text_small, face: MEDIUM, color: p.c.muted })
+    for i in first..(first + shown) {
+        let a: view cae.Action = menu.actions[i.to_u64()]
+        let ry = y + 34 + (i - first) * 34
+        if i == at {
+            fill(mut p, x + 7, ry, w - 14, 34, 6, p.c.selection)
+        }
+        let color = if i == at { p.c.on_selection } else if a.danger { p.c.danger } else { p.c.text }
+        icon(mut p, a.icon, x + 26, ry + 17, 17, color)
+        let right = x + w - 17
+        let keys = if i == 0 { "Enter" } else { a.keys.clone() }
+        if !keys.is_empty() {
+            right = caps(mut p, keys, right, ry + 17) - 8
+        }
+        text(mut p, a.title, x + 45, ry + 17, right - x - 45, Style { size: p.m.text_body, color })
+        hit(mut p, x + 7, ry, w - 14, 34, .Action { at: i.to_u64() })
+    }
+}
+
+priv fn dialog(mut p: Pen, ask: cae.Confirm) needs { cae.Shell } {
+    let w: i32 = 360
+    let body = Style { size: p.m.text_body, color: cae.blend(p.c.text, p.c.muted, 600) }
+    let said = wrap(p, ask.body, w - 44, body, 4)
+    let h = 134 + said.len().to_i32() * 20
+    let x = (p.m.width - w) / 2
+    let y = (p.m.height - h) / 2
+    fill(mut p, 0, 0, p.m.width, p.m.height, p.m.radius, p.c.scrim)
+    hit(mut p, 0, 0, p.m.width, p.m.height, .Panel)
+    card(mut p, x, y, w, h)
+    text(mut p, ask.title, x + 22, y + 32, w - 44, Style { size: 16, face: BOLD, color: p.c.text })
+    lines(mut p, said, x + 22, y + 62, 20, w - 44, body)
+    let by = y + h - 66
+    let half = (w - 52) / 2
+    let st = Style { size: 15, face: MEDIUM, color: p.c.text }
+    button(mut p, "Cancel", "Esc", x + 22, by, half, st, p.c.button, .Cancel)
+    button(mut p, ask.ok, "Enter", x + 30 + half, by, half, Style { color: p.c.knob, ..st }, p.c.danger_button, .Ok)
+}
+
+priv fn button(
+    mut p: Pen, s: str, key: str, x: i32, y: i32, w: i32, st: Style, back: u32, target: cae.Target,
+) needs { cae.Shell } {
+    fill(mut p, x, y, w, 44, 8, back)
+    let cap: i32 = if key == "Esc" { 28 } else { 20 }
+    let both = width(p, s, st) + 8 + cap
+    let left = x + (w - both) / 2
+    text(mut p, s, left, y + 22, 0, st)
+    let _ = caps(mut p, key, left + both, y + 22)
+    hit(mut p, x, y, w, 44, target)
+}

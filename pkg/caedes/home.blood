@@ -1,0 +1,248 @@
+/// The first screen: applications and commands, found by typing.
+namespace cae.app
+
+pub struct Home {
+    /// Commands, applications and settings pages, ready to search, then the open windows.
+    pub entries: Vec<cae.Entry> = []
+    /// What each application starts. Texts that `entries` holds already are dropped.
+    pub apps: Vec<cae.apps.App> = []
+    /// How many of `entries` are no windows. Those are only there while the panel shows.
+    priv base: u64 = 0
+    /// Snippets and files that match what was typed.
+    priv found: Vec<cae.Item> = []
+    priv files: Vec<cae.Item> = []
+    pub uses: Vec<cae.Use> = []
+    pub config: cae.Config = cae.Config {}
+    /// Seconds since 1970, and seconds east of UTC. The main loop keeps them right.
+    pub now: u64 = 0
+    pub offset: i32 = 0
+    /// What was opened last, until the app has counted it.
+    pub opened: str = ""
+}
+
+priv const CALC: str = "calc"
+
+/// Name, title, icon and more words that find it.
+priv const COMMANDS: [(str, str, str, str); 8] = [
+    ("settings", "Settings", "gear", "preferences options configure theme shortcut")
+    ("clipboard", "Clipboard History", "clipboard", "copied paste copies")
+    ("files", "Search Files", "folder", "find documents folders")
+    ("windows", "Switch Windows", "windows", "open windows virtual desktops")
+    ("emoji", "Emoji", "smile", "smiley symbol picker")
+    ("snippets", "Snippets", "text", "text template paste")
+    ("reload", "Refresh applications", "restart", "reload rescan")
+    ("quit", "Quit Caedes", "cross", "exit stop close")
+]
+
+/// Fewest letters for which more than names in memory is searched.
+priv const ENOUGH: u64 = 2
+priv const MOST_FOUND: u64 = 5
+
+/// Take in a new list of applications and settings pages.
+pub fn Home.fill(mut h: Home, move apps: Vec<cae.apps.App>, pages: Vec<cae.apps.Page>) {
+    h.entries = [
+        cae.Entry { id: "cmd:$name", title: title.clone(), subtitle: "Caedes", icon: .Line(icon.clone()), kind: "Command", keywords: words.clone() }
+        for (name, title, icon, words) in COMMANDS
+    ]
+    h.entries.append_move(cae.power.entries())
+    for a in mut apps {
+        h.entries.push(cae.apps.entry(a))
+        a.keywords = ""
+        a.generic = ""
+    }
+    for p in pages {
+        h.entries.push(cae.apps.page_entry(p))
+    }
+    h.base = h.entries.len()
+    h.apps = move apps
+}
+
+/// The windows that are open now, in place of those before.
+pub fn Home.windows(mut h: Home, open: Vec<cae.windows.Window>) {
+    h.entries.truncate(h.base)
+    h.entries.append_move(cae.windows.entries(open, h.entries))
+}
+
+/// Read what matches from the disk.
+pub fn Home.look(mut h: Home, query: str) needs { cae.Disk } {
+    h.found = if query.trim().len() < ENOUGH { [] } else { cae.snippets.quick(query, MOST_FOUND) }
+    h.files = cae.files.quick(query, MOST_FOUND)
+}
+
+/// Give back what is only needed while the panel shows.
+pub fn Home.rest(mut h: Home) {
+    h.entries.truncate(h.base)
+    h.found = []
+    h.files = []
+}
+
+pub fn Home.view(h: Home, query: str) -> cae.View {
+    let sections = cae.search.root(h.entries, h.uses, h.config, query, h.now)
+    if cae.calc.answer(query) is .Some(card) {
+        let answer = cae.Item { id: CALC, title: "Calculator", hero: .Some(card.clone()) }
+        sections.insert(0, cae.Section { title: "Calculator", items: [answer] }) ?? ()
+    }
+    if !h.found.is_empty() {
+        let own = cae.Section { title: "Snippets", items: h.found.clone() }
+        // Someone who types a snippet's whole keyword wants it.
+        let named = !h.found[0].alias.is_empty() && h.found[0].alias.lower() == query.trim().lower()
+        if named { sections.insert(0, own) ?? () } else { sections.push(own) }
+    }
+    if !h.files.is_empty() {
+        sections.push(cae.Section { title: "Files", items: h.files.clone() })
+    }
+    let n: u64 = 0
+    for s in sections {
+        n += s.items.len()
+    }
+    cae.View {
+        status: if query.is_empty() { "Caedes" } else if n == 1 { "1 result" } else { "$n results" }
+        placeholder: "Search for anything..."
+        back: false
+        sections
+    }
+}
+
+pub fn Home.actions(h: Home, item: str) -> Vec<cae.Action> {
+    let out: Vec<cae.Action> = []
+    if item.is_empty() { return out }
+    if item == CALC {
+        return [
+            cae.Action { id: "copy-answer", title: "Copy answer", icon: .Line("copy") }
+            cae.Action { id: "copy-card", title: "Copy question and answer", icon: .Line("text"), keys: "Ctrl+Shift+C" }
+            cae.Action { id: "go-on", title: "Go on with the answer", icon: .Line("calculator"), keys: "Ctrl+Enter" }
+        ]
+    }
+    if item.starts_with("win:") {
+        return [
+            cae.Action { id: "focus", title: "Switch to", icon: .Line("enter") }
+            cae.Action { id: "close", title: "Close", icon: .Line("cross"), keys: "Ctrl+D" }
+        ]
+    }
+    if item.starts_with("file:") { return cae.files.Files.new(h.now, h.offset).actions(item) }
+    if item.starts_with("snip:") {
+        return [
+            cae.Action { id: "snippet:use", title: cae.USE, icon: .Line("enter") }
+            cae.Action { id: "snippet:copy", title: "Copy", icon: .Line("copy"), keys: "Ctrl+Enter" }
+        ]
+    }
+    if h.app(item) is .Some(at) {
+        out.push(cae.Action { id: "open:", title: "Open", icon: .Line("enter") })
+        for x in h.apps[at].actions {
+            out.push(cae.Action { id: "open:${x.id}", title: x.name.clone(), icon: .Line("windows") })
+        }
+    } else if cae.power.op(item) is .Some(_) {
+        for x in cae.power.actions(item) {
+            out.push(cae.Action { id: "open:", icon: .Line("enter"), ..x.clone() })
+        }
+    } else {
+        out.push(cae.Action { id: "open:", title: if item.starts_with("page:") { "Open" } else { "Open command" }, icon: .Line("enter") })
+    }
+    let kept = h.config.favourites.contains(item)
+    out.push(cae.Action { id: "favourite", title: if kept { "Remove from Favourites" } else { "Add to Favourites" }, icon: .Line("star"), keys: "Ctrl+F" })
+    out.push(cae.Action { id: "alias", title: "Use the search text as alias", icon: .Line("tag") })
+    if h.alias(item) is .Some(name) {
+        out.push(cae.Action { id: "no-alias", title: "Remove the alias $name", icon: .Line("cross") })
+    }
+    out.push(cae.Action { id: "copy", title: "Copy name", icon: .Line("copy"), keys: "Ctrl+Shift+C" })
+    out
+}
+
+pub fn Home.run(mut h: Home, action: str, item: str, query: str) -> cae.Effect {
+    if item.starts_with("file:") {
+        let f = cae.files.Files.new(h.now, h.offset)
+        return f.run(action, item, query)
+    }
+    match action {
+        "favourite" => {
+            let ids = h.config.favourites.clone()
+            if ids.contains(item) {
+                ids.retain({ id => id != item })
+            } else {
+                ids.push(item.clone())
+            }
+            return .Set { key: "search.favourites", value: cae.config.print_ids(ids) }
+        }
+        "alias" | "no-alias" => {
+            let name = query.trim()
+            if action == "alias" && name.is_empty() {
+                return .Say("Type the alias in the search field first")
+            }
+            let all: Vec<cae.Alias> = []
+            for a in h.config.aliases {
+                // One alias for each item, and one item for each alias.
+                if a.item != item && (action != "alias" || a.name.lower() != name.lower()) {
+                    all.push(a.clone())
+                }
+            }
+            if action == "alias" {
+                all.push(cae.Alias { item: item.clone(), name: name.clone() })
+            }
+            return .Set { key: "search.aliases", value: cae.config.print_aliases(all) }
+        }
+        "copy-answer" => return .Copy(cae.calc.plain(query))
+        "go-on" => return .Query(cae.calc.plain(query))
+        "copy-card" => {
+            let card = cae.calc.answer(query) ?? return .None
+            return .Copy("${card.from} = ${card.to}")
+        }
+        "copy" => return .Copy(h.title(item))
+        "focus" | "close" | "snippet:use" | "snippet:copy" => {
+            return .Perform { action: action.clone(), item: item.clone(), value: "" }
+        }
+        _ => {}
+    }
+    let which = std.text.strip_prefix(action, "open:") ?? return .None
+    h.opened = item.clone()
+    if h.app(item) is .Some(at) {
+        return try { .Run(cae.apps.launch(h.apps[at], which)?) } catch { cae.Failed { what } => .Say(what) }
+    }
+    if cae.power.op(item) is .Some(op) { return .Power(op) }
+    if after(item, "page:") is .Some(name) {
+        return .Run(cae.Launch { argv: ["systemsettings", name.clone()], app: "systemsettings.desktop" })
+    }
+    match item {
+        "cmd:reload" => .Reload
+        "cmd:quit" => .Quit
+        _ => if screen_of(after(item, "cmd:") ?? "") is .Some(s) { .Open(s) } else { .None }
+    }
+}
+
+/// The screen a word on the command line or a `cmd:` item stands for.
+pub fn screen_of(word: str) -> Option<cae.Screen> {
+    let all: [cae.Screen; 7] = [.Home, .Settings, .Clipboard, .Files, .Windows, .Emoji, .Snippets]
+    for s in all {
+        if s.name() == word { return .Some(s) }
+    }
+    .None
+}
+
+priv fn Home.app(h: Home, item: str) -> Option<u64> {
+    let id = std.text.strip_prefix(item, "app:") ?? return .None
+    h.apps.find_index({ a => a.id == id })
+}
+
+priv fn Home.alias(h: Home, item: str) -> Option<str> {
+    let at = h.config.aliases.find_index({ a => a.item == item }) ?? return .None
+    .Some(h.config.aliases[at].name.clone())
+}
+
+pub fn Home.title(h: Home, item: str) -> str {
+    let at = h.entries.find_index({ e => e.id == item }) ?? return item.clone()
+    h.entries[at].title.clone()
+}
+
+/// The name of the program a window belongs to, or empty, and whether it is a terminal.
+pub fn Home.program(h: Home, class: str) -> (str, bool) {
+    let want = class.lower()
+    for a in h.apps {
+        let id = (std.text.strip_suffix(a.id, ".desktop") ?? a.id).lower()
+        if id == want || id.ends_with(".$want") { return (a.name.clone(), a.emulator) }
+    }
+    ("", false)
+}
+
+/// What follows `prefix`, if `s` starts with it.
+fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..s.len()].clone()) } else { .None }
+}

@@ -1,0 +1,28 @@
+/// What was opened how often, kept for the ranking in `~/.local/share/caedes/uses`.
+namespace cae.app
+
+priv const MOST: u64 = 262144
+
+priv fn uses_file() -> str needs { std.sys.Env } {
+    let own = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    let dir = if own.starts_with("/") { own } else { "${std.sys.Env.var("HOME") ?? ""}/.local/share" }
+    "$dir/caedes/uses"
+}
+
+pub fn load_uses() -> Vec<cae.Use> needs { std.sys.Fs, std.sys.Env } {
+    let bytes = std.sys.Fs.read_regular_bounded(uses_file(), MOST) ?? return []
+    cae.search.parse_uses(bytes.to_str() ?? "")
+}
+
+/// What a person opens is their own business, so nobody else may read the file.
+pub fn save_uses(uses: Vec<cae.Use>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = uses_file()
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    let done = try f.write_all(cae.search.print_uses(uses))
+    if done is .Err(e) {
+        f.abort()
+        fail e.clone()
+    }
+    std.sys.AtomicFile.commit(move f)?
+}

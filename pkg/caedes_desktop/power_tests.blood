@@ -1,0 +1,41 @@
+namespace cae.power
+
+test "those that close applications ask first, and each entry makes exactly its one call" {
+    provide { cae.bus.Raw.Fake, Live } {
+        let all = entries()
+        assert [e.id.clone() for e in all] == ["power:suspend", "power:lock", "power:shut-down", "power:reboot", "power:log-out"]
+        let calls = ["300 Suspend 1", "301 Lock", "302 logoutAndShutdown", "303 logoutAndReboot", "304 logout"]
+        for i in 0..all.len() {
+            let .Some(o) = op(all[i].id) else { assert false }
+            let act = actions(all[i].id)
+            let asks = i >= 2
+            assert act.len() == 1 && act[0].danger == asks && act[0].confirm.is_some() == asks
+            cae.Power.ask(o)?
+            assert cae.bus.Line.sent() == if i == 0 { ["open 1", calls[0].clone()] } else { [calls[i].clone()] }
+        }
+        for bad in ["", "power:", "power:hibernate", "power:lock ", "app:lock"] {
+            assert op(bad) is .None && actions(bad).is_empty()
+        }
+        cae.bus.Line.break_bus()
+        assert (try cae.Power.ask(.Suspend)) is .Err(f) && f.what == "Can't suspend: out of reach"
+        // The system bus is not left open.
+        assert cae.bus.Line.sent() == ["open 1", "300 Suspend 1", "close 1"]
+    }
+}
+
+test "answers close the system bus, refusals are told" {
+    provide { cae.bus.Raw.Fake } {
+        for i in 0u32..5 {
+            let bus: i32 = if i == 0 { 1 } else { 0 }
+            assert handle(mut cae.bus.message("2", bus, ASKED + i, "", [])) is .None
+            assert handle(mut cae.bus.message("3", bus, ASKED + i, "a.B", ["not today"])) is .Some(f) && f.what.ends_with(": not today")
+            // Applications may take their time, but a password prompt has a limit of its own.
+            assert handle(mut cae.bus.message("3", bus, ASKED + i, "org.freedesktop.DBus.Error.NoReply", ["late"])).is_some() == (i < 2)
+            assert cae.bus.Line.sent().len() == if i == 0 { 3 } else { 0 }
+        }
+        for token in [0u32, 299, 305, 4294967295] {
+            assert handle(mut cae.bus.message("3", 0, token, "a.B", ["x"])) is .None
+        }
+        assert handle(mut cae.bus.message("1", 0, ASKED, "a.B", ["x"])) is .None
+    }
+}

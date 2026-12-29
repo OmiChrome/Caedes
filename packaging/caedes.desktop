@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Caedes
+GenericName=Launcher
+Comment=Find and open applications, files and commands
+Exec=/usr/bin/caedes toggle
+Icon=caedes
+Terminal=false
+Categories=Utility;
+Keywords=launcher;search;run;
+StartupNotify=false
+# KWin 6.7 and older let only programs that ask here list windows and paste. Exec must be absolute.
+X-KDE-Wayland-Interfaces=org_kde_plasma_window_management,org_kde_kwin_fake_input

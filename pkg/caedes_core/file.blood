@@ -1,0 +1,98 @@
+/// Where our files are, and changing a small text file so that nothing in it can be lost.
+namespace cae.file
+
+/// Our folder below `$variable`, or below `rest` in the home folder: `("XDG_CONFIG_HOME", ".config")`.
+pub fn folder(variable: str, rest: str) -> str needs { std.sys.Env } fails { cae.Failed } {
+    "${base(variable, rest)?}/caedes"
+}
+
+/// The folder of an XDG variable itself.
+pub fn base(variable: str, rest: str) -> str needs { std.sys.Env } fails { cae.Failed } {
+    // The XDG rules say to ignore a relative folder.
+    if std.sys.Env.var(variable) is .Some(dir) && dir.starts_with("/") {
+        return dir.clone()
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return "$home/$rest"
+    }
+    fail cae.Failed { what: "Our folders can't be found, because HOME is not set." }
+}
+
+/// The text of a file, or an empty one if there is no file. `what` names it in a message: `settings file`.
+pub fn read(path: str, what: str, most: u64) -> str needs { std.sys.Fs } fails { cae.Failed } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(path, most)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return ""
+        std.sys.IoError { kind: .Invalid, .. } => fail cae.Failed { what: "The $what is not a normal file, or is larger than ${most / 1024} KB." }
+        std.sys.IoError { kind, .. } => fail cae.Failed { what: "The $what can't be read: ${reason(kind)}." }
+    }
+    try { bytes.to_str()? } catch { _ => fail cae.Failed { what: "The $what is not plain UTF-8 text." } }
+}
+
+/// How often `change` starts again when another program writes the file meanwhile.
+priv const TRIES: u64 = 3
+
+/// Read the file, let `edit` give its new text, and put that in its place. The file is always whole on the
+/// disk, whatever happens. One that can't be read is left alone, and so is one the user made read-only.
+pub fn change(path: str, what: str, most: u64, edit: str -> str fails E) needs { std.sys.Fs } fails { cae.Failed, E } {
+    for _ in 0..TRIES {
+        let old = read(path, what, most)?
+        let new = edit(old)?
+        if new.len() > most {
+            fail cae.Failed { what: "The $what would grow past ${most / 1024} KB." }
+        }
+        if new == old || replace(path, what, most, old, new)? {
+            return
+        }
+    }
+    fail cae.Failed { what: "The $what keeps changing, so it was left alone. Please try again." }
+}
+
+/// False, with nothing changed, if the file no longer holds `old`.
+priv fn replace(path: str, what: str, most: u64, old: str, new: str) -> bool needs { std.sys.Fs } fails { cae.Failed } {
+    try {
+        // Users keep such files in a dotfiles folder and link to them: write there, and keep the link.
+        let real = std.sys.Fs.resolve(path)?
+        std.sys.Fs.make_dir_all(std.path.parent(real) ?? "/")?
+        let mode: u32 = 0o600
+        if std.sys.Fs.exists(real)? {
+            // A layer in memory has no modes and answers 0.
+            let has = std.sys.Fs.stat(real)?.mode.to_u32() & 0o777
+            if has != 0 && has & 0o200 == 0 {
+                fail cae.Failed { what: "The $what is read-only, so it was left alone." }
+            }
+            mode = if has == 0 { mode } else { has & 0o600 }
+        }
+        let f = std.sys.AtomicFile.create(real, mode)?
+        let done = try f.write_all(new)
+        if done is .Err(e) {
+            // A failed write must not leave the new file behind.
+            f.abort()
+            fail e.clone()
+        }
+        // As late as possible, though a change in the instant before the rename is still lost.
+        let still = try read(path, what, most)
+        if !(still is .Ok(now) && now == old) {
+            f.abort()
+            return false
+        }
+        std.sys.AtomicFile.commit_durable(move f, .Ordered)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => fail cae.Failed { what: "The $what can't be written: ${reason(kind)}." }
+        cae.Failed { what: why } => fail cae.Failed { what: why }
+    }
+}
+
+/// An error of the disk in words.
+pub fn reason(kind: std.sys.IoKind) -> str {
+    match kind {
+        .Denied | .NotPermitted => "permission denied"
+        .NotFound => "it is not there"
+        .IsDir | .NotDir | .Exists | .NotEmpty | .Invalid => "something else has its name"
+        .Other(28) => "the disk is full"
+        .Other(30) => "the disk is read-only"
+        .Other(40) => "its link leads nowhere"
+        .Other(code) => "error $code"
+        .TimedOut | .BrokenPipe | .UnexpectedEof | .WouldBlock => "the disk did not answer"
+    }
+}

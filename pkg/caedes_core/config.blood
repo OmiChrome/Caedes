@@ -1,0 +1,43 @@
+/// Settings, with the defaults a missing file or key gives.
+namespace cae
+
+@derive(Eq)
+pub struct Config {
+    /// The global shortcut, such as `Meta+Space`. Empty turns it off.
+    pub shortcut: str = "Meta+Space"
+    pub start_at_login: bool = false
+    pub tray: bool = true
+    pub close_on_click: bool = true
+    /// Opening again within this time shows the last screen. No timer runs: the clock is read on open.
+    pub home_after_s: u64 = 90
+    pub theme: str = "caedes"
+    /// Empty: Plasma's font.
+    pub font: str = ""
+    /// Empty: Plasma's icon theme.
+    pub icons: str = ""
+    /// Percent of normal text size.
+    pub text_percent: u64 = 100
+    /// Show only the search bar until something is typed.
+    pub compact: bool = false
+    pub dim: bool = true
+    /// Item ids in the order shown.
+    pub favourites: Vec<str> = []
+    pub aliases: Vec<Alias> = []
+    /// Item ids never shown in root search.
+    pub hidden: Vec<str> = []
+    /// Remember what is copied, for the clipboard history.
+    pub clip_keep: bool = true
+    /// Remember nothing for now. The history stays.
+    pub clip_pause: bool = false
+    /// Days before an unpinned copy is dropped.
+    pub clip_days: u64 = 30
+    /// 0: the yellow of plain emoji. 1 to 5: Unicode's skin tones, light to dark.
+    pub emoji_tone: u64 = 0
+}
+
+/// Typing `name` puts `item` first.
+@derive(Eq)
+pub struct Alias {
+    pub item: str
+    pub name: str
+}

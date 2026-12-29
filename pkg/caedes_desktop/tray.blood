@@ -1,0 +1,40 @@
+/// The tray icon and its menu. `tray.c` holds the protocol and the labels.
+namespace cae.tray
+
+pub extern service Icon {
+    fn show() -> i32 = "cae_tray_show";
+    fn hide() = "cae_tray_hide";
+}
+
+@derive(Copy, Eq)
+pub enum Asked {
+    Toggle
+    Settings
+    Refresh
+    OpenConfig
+    Quit
+}
+
+/// Shows the icon, now or as soon as there is a tray. May be called again at any time.
+pub fn start() needs { Icon } fails { cae.Failed } {
+    match Icon.show() {
+        0 => {}
+        -17 => { fail cae.Failed { what: "The tray icon belongs to another copy of Caedes" } }
+        _ => { fail cae.Failed { what: "The tray icon can't be shown: the session bus is out of reach" } }
+    }
+}
+
+/// What the user picked, if that is what this message tells.
+pub fn handle(m: cae.bus.Message) -> Option<Asked> {
+    if m.kind != .Picked {
+        return .None
+    }
+    match m.token {
+        1 => .Some(.Toggle)
+        2 => .Some(.Settings)
+        3 => .Some(.Refresh)
+        4 => .Some(.OpenConfig)
+        6 => .Some(.Quit)
+        _ => .None
+    }
+}

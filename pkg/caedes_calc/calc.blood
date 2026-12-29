@@ -1,0 +1,154 @@
+/// The calculator: whether a text is a calculation, and its answer. The telling apart of dates, phone
+/// numbers and sums is from src/numen/numen.cpp of libnumen, Copyright (c) 2026 Aurélien Brabant,
+/// BSD 3-Clause (NOTICE).
+namespace cae.calc
+
+/// Longer questions are not sums someone typed.
+priv const MAX_BYTES: u64 = 256
+/// From here on an f64 can't hold every whole number.
+priv const EXACT: f64 = 9007199254740992.0
+
+/// The answer card, or `.None` when the text is not a calculation. A leading `=` asks for an answer even
+/// when the text could be something else.
+pub fn answer(query: str) -> Option<cae.Hero> {
+    let r = work_out(query)?
+    let hero = cae.Hero { from: r.text.clone(), from_note: "Question", to: digits(r.result.n, true), to_note: "Answer" }
+    if r.result.unit is .Some(u) {
+        hero.to.push(" ${UNITS[u].symbol}")
+        hero.to_note = capital(UNITS[u].many)
+        if r.source is .Some(from) {
+            hero.from_note = "${capital(UNITS[from].many)} to ${UNITS[u].many}"
+        }
+    }
+    .Some(hero)
+}
+
+/// The bare number to copy, or an empty text.
+pub fn plain(query: str) -> str {
+    if work_out(query) is .Some(r) { digits(r.result.n, false) } else { "" }
+}
+
+priv struct Answer {
+    /// The question, tidied.
+    text: str
+    result: Value
+    /// The unit it was before a conversion.
+    source: Option<u64>
+}
+
+priv fn work_out(query: str) -> Option<Answer> {
+    if query.len() > MAX_BYTES {
+        return .None
+    }
+    let text = query.replace("×", "*").replace("÷", "/").replace("−", "-").replace("\u{a0}", " ").replace("\u{202f}", " ")
+    text = std.text.join(text.split_whitespace(), " ")
+    let forced = text.starts_with("=")
+    if forced {
+        text = text[1..text.len()].trim()
+    }
+    // The end of a sum that is still being typed does not count yet.
+    while !text.is_empty() && std.bytes.of_str("+-*/^(=").contains(text.byte(text.len() - 1)) {
+        text = text[0..text.len() - 1].trim()
+    }
+    if text.is_empty() || !forced && (is_dated(text) || is_phone(text)) {
+        return .None
+    }
+    let r = Reader { text: text.clone() }
+    let v = (try r.question()).ok()?
+    if !(forced || r.worked) || !std.f64.is_finite(v.n) {
+        return .None
+    }
+    .Some(Answer { text: "$text${std.text.repeat(")", r.open)}", result: v, source: r.source })
+}
+
+/// `2024-01-18` or `2023-24`: a date or a period, as in file names, rather than a sum.
+priv fn is_dated(text: str) -> bool {
+    let groups = text.replace("/", "-").split("-")
+    let years: u64 = 0
+    for i in 0..groups.len() {
+        let g: view str = groups[i]
+        if g.is_empty() || g.len() > 4 || !only_digits(g) {
+            return false
+        }
+        if g.len() == 4 && (g.starts_with("19") || g.starts_with("20")) && (i == 0 || i == groups.len() - 1) {
+            years += 1
+        } else if g.len() > 2 {
+            return false
+        }
+    }
+    years == 1 && (groups.len() == 3 || groups.len() == 2 && !text.contains("/"))
+}
+
+/// `555-123-4567`, `+1 (555) 123-4567` or `(020) 7946-0958`. Two groups alone, such as 500-1000, stay a
+/// sum, and so does anything with spaces around its signs.
+priv fn is_phone(text: str) -> bool {
+    if text.contains(" -") || text.contains("- ") || text.contains("(-") || (text.rfind("+") ?? 0) > 0 {
+        return false
+    }
+    let groups = text.replace("+", " ").replace("-", " ").replace("(", " ").replace(")", " ").split_whitespace()
+    let total: u64 = 0
+    let sure = text.starts_with("+") && groups.len() > 2 || text.contains("(")
+    let short = groups.len() > 2
+    for i in 0..groups.len() {
+        let g: view str = groups[i]
+        if !only_digits(g) {
+            return false
+        }
+        total += g.len()
+        sure = sure || g.starts_with("0") && g.len() > 2
+        let left = groups.len() - i
+        short = short && (if left == 1 { g.len() == 4 } else if left == 2 { g.len() == 3 } else { g.len() < 4 })
+    }
+    groups.len() > 1 && total >= 7 && total <= 15 && (sure || short)
+}
+
+priv fn only_digits(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !is_digit(b) {
+            return false
+        }
+    }
+    true
+}
+
+/// To 12 significant digits.
+priv fn digits(n: f64, grouped: bool) -> str {
+    let size = n.abs()
+    if size >= EXACT || size > 0.0 && size < 1e-6 {
+        let s = std.text.fmt_f64_sci(n, 11)
+        let e = s.find("e") ?? s.len()
+        return "${without_zeros(s[0..e])}${s[e..s.len()]}"
+    }
+    if n == n.trunc() {
+        return group("${n.to_i64()}", grouped)
+    }
+    let ahead = size.log10().floor().to_i64() + 1
+    let s = without_zeros(std.text.fmt_f64_fixed(n, std.num.clamp(12 - ahead, 0, 18).to_u64()))
+    group(if s == "-0" { "0" } else { s }, grouped)
+}
+
+/// Without the zeros that end a fraction.
+priv fn without_zeros(s: str) -> str {
+    let n = s.len()
+    while s.contains(".") && s.byte(n - 1) == '0' {
+        n -= 1
+    }
+    if s.byte(n - 1) == '.' { s[0..n - 1].clone() } else { s[0..n].clone() }
+}
+
+/// `1,234,567.5`
+priv fn group(s: str, grouped: bool) -> str {
+    let end = s.find(".") ?? s.len()
+    let out = ""
+    for i in 0..s.len() {
+        if grouped && i > 0 && i < end && (end - i) % 3 == 0 && s.byte(i - 1) != '-' {
+            out.push(",")
+        }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+priv fn capital(s: str) -> str {
+    "${s[0..1].upper()}${s[1..s.len()]}"
+}

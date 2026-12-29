@@ -1,0 +1,93 @@
+namespace cae.apps
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn desktop(name: str, more: str) -> str {
+    "[Desktop Entry]\nType=Application\nName=$name\nExec=run\n$more\n"
+}
+
+priv fn ids(apps: Vec<App>) -> Vec<str> {
+    apps.map { a => a.id.clone() }
+}
+
+/// The usual variables, with everything below made-up folders.
+priv fn set_up() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/user")
+    std.sys.Env.Test.set("XDG_DATA_DIRS", "/usr/share:relative:/usr/share/:/opt/share")
+    std.sys.Env.Test.set("XDG_CURRENT_DESKTOP", "Fancy:KDE")
+    std.sys.Env.Test.set("PATH", "relative:/bin")
+}
+
+test "the first file of an id counts, from the user's folder down" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_up()
+        put("/usr/share/applications/one.desktop", desktop("System one", ""))?
+        put("/home/user/.local/share/applications/one.desktop", desktop("My one", ""))?
+        put("/usr/share/applications/gone.desktop", desktop("Gone", ""))?
+        put("/home/user/.local/share/applications/gone.desktop", desktop("Gone", "Hidden=true"))?
+        put("/usr/share/applications/broken.desktop", desktop("Broken", ""))?
+        put("/home/user/.local/share/applications/broken.desktop", "")?
+        put("/opt/share/applications/kde/two.desktop", desktop("Two", ""))?
+        put("/usr/share/applications/kde-two.desktop", desktop("Better two", ""))?
+        put("/opt/share/applications/a/b/three.desktop", desktop("Three", ""))?
+        put("/usr/share/applications/readme.txt", desktop("Not one", ""))?
+        let apps = load()
+        assert ids(apps) == ["a-b-three.desktop", "kde-two.desktop", "one.desktop"]
+        assert apps[1].name == "Better two"
+        assert apps[2].name == "My one"
+        assert apps[2].path == "/home/user/.local/share/applications/one.desktop"
+        let watch = folders()
+        watch.sort()
+        assert watch == [
+            "/home/user/.local/share/applications"
+            "/opt/share/applications"
+            "/opt/share/applications/a"
+            "/opt/share/applications/a/b"
+            "/opt/share/applications/kde"
+            "/usr/share/applications"
+        ]
+    }
+}
+
+test "the whole list stays below its limit" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        set_up()
+        let exec = std.text.repeat("x", 8000)
+        for i in 1000..1700 {
+            put("/usr/share/applications/$i.desktop", "[Desktop Entry]\nName=n\nExec=$exec\n")?
+        }
+        let apps = load()
+        let sum: u64 = 0
+        for a in apps {
+            sum += size_of_app(a)
+        }
+        assert sum <= MAX_LIST
+        assert apps.len() > 450
+        assert apps[0].id == "1000.desktop"
+    }
+}
+
+test "links in circles neither multiply applications nor use up the folders" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let dir = std.test.TempDir.new_in("/tmp", "caedes-apps")?.keep()
+        std.sys.Env.Test.set("HOME", dir)
+        std.sys.Env.Test.set("XDG_DATA_DIRS", "$dir/system")
+        let own = "$dir/.local/share/applications"
+        put("$own/one.desktop", desktop("One", ""))?
+        put("$dir/system/applications/kde/two.desktop", desktop("Two", ""))?
+        put("$dir/elsewhere/three.desktop", desktop("Three", ""))?
+        for i in 0..10 {
+            std.sys.Fs.symlink(".", "$own/loop$i")?
+        }
+        std.sys.Fs.symlink("$dir/system/applications/kde", "$own/a")?
+        std.sys.Fs.symlink("$dir/system/applications", "$own/b")?
+        std.sys.Fs.symlink("$dir/elsewhere", "$own/c")?
+        std.sys.Fs.symlink("$dir/missing", "$own/d")?
+        assert ids(load()) == ["c-three.desktop", "kde-two.desktop", "one.desktop"]
+        assert folders().len() == 4
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

@@ -1,0 +1,132 @@
+namespace cae.clip
+
+// Friday, 15 January 2027, 08:00 UTC.
+priv const MORNING: u64 = 1800000000
+
+priv fn paste_in(kind: Kind, bytes: [u8], now: u64) needs { Disk } fails { cae.Failed, std.sys.IoError } {
+    let path = incoming("")?
+    std.sys.Fs.write(path, bytes.to_vec())?
+    keep(kind, path, "Editor", now)?
+}
+
+/// Five made-up copies, 1 to 5, oldest first. Their ids are their times.
+priv const WHEN: [u64; 5] = [1799740800, 1799913600, 1799992800, 1799996400, 1799999940]
+
+priv fn id(n: u64) -> str { "clip:${WHEN[n - 1]}" }
+
+priv fn sample() -> Clipboard needs { Disk, std.sys.Env.TestControl } fails { cae.Failed, std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", "/home/user")
+    paste_in(.Text, "https://example.com/desktop/", WHEN[0])?
+    paste_in(.Text, "Meeting moved to 4 pm,\n\troom 12", WHEN[1])?
+    paste_in(.Files, "file:///home/user/Downloads/a%20plan.pdf\r\nfile:///home/user/Downloads/b\r\nfile:///home/user/Downloads/c\r\n", WHEN[2])?
+    paste_in(.Text, "name@example.com", WHEN[3])?
+    let picture = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x07\x80\x00\x00\x04\x38".to_vec()
+    picture.append_copy(std.Vec.filled(841900, 7u8))
+    paste_in(.Image, picture, WHEN[4])?
+    let c = Clipboard.new(MORNING, 3600)
+    c.look("")
+    c
+}
+
+priv fn rows_of(c: Clipboard, query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in c.view(query).sections {
+        for it in s.items {
+            out.push("${s.title}|${it.title}|${it.kind}")
+        }
+    }
+    out
+}
+
+/// The one item that a search finds, or how many.
+priv fn only(mut c: Clipboard, query: str) -> str needs { Disk } {
+    c.look(query)
+    let v = c.view(query)
+    if v.count() == 1 && v.item(0) is .Some(it) { it.id.clone() } else { "${v.count()} found" }
+}
+
+test "the list is grouped by day, and chips and letters narrow it" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let c = sample()?
+        assert rows_of(c, "") == [
+            "Today|Image 1920 \u{d7} 1080|08:59"
+            "Today|name@example.com|08:00"
+            "Today|3 files from Downloads|07:00"
+            "Yesterday|Meeting moved to 4 pm, room 12|09:00"
+            "Older|example.com/desktop|12 Jan"
+        ]
+        assert c.view("").status == "Clipboard History" && c.view("").note == ""
+        for (query, n) in [("room 12", 2u64), ("ROOM", 2), ("a plan", 3), (" 1920x1080 ", 5), ("https://ex", 1), ("png", 5), ("@example", 4)] {
+            assert only(mut c, query) == id(n)
+        }
+        assert only(mut c, "no such thing") == "0 found" && c.view("no such thing").detail is .None
+        c.look("meeting")
+        assert c.view("meeting").status == "1 result" && c.view("meeting").item(0) is .Some(it) && it.marks == 0x7f
+        for (chip, found) in [("chip:1", "2 found"), ("chip:2", id(5)), ("chip:3", id(1)), ("chip:4", id(3)), ("chip:0", "5 found")] {
+            assert c.run(chip, "", "") == .Refresh && only(mut c, "") == found
+        }
+        assert c.run("chip:5", "", "") == .None
+    }
+}
+
+test "items are handed over as what they are" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let c = sample()?
+        let item = "${folder()?}/item-"
+        assert c.perform("paste", id(4), "")? == .Paste("name@example.com")
+        assert c.perform("copy", id(4), "")? == .Copy("name@example.com")
+        assert c.perform("open", id(1), "")? == .OpenUri("https://example.com/desktop/")
+        assert c.perform("open", id(3), "")? == .OpenUri("file:///home/user/Downloads/")
+        assert c.perform("open", id(4), "")? == .None
+        assert c.perform("paste", id(5), "")? == cae.Effect.Give { format: "image/png", path: "$item${WHEN[4]}", paste: true }
+        assert c.perform("copy", id(3), "")? == cae.Effect.Give { format: "text/uri-list", path: "$item${WHEN[2]}", paste: false }
+        assert (try c.perform("paste", "clip:44", "")) is .Err(e) && e.what == "This item is no longer there"
+    }
+}
+
+test "pin, delete, and delete everything else" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        let c = sample()?
+        assert c.actions(id(4)).map { a => a.id.clone() } == ["paste", "copy", "pin", "delete", "pause", "clear"]
+        assert c.actions(id(4))[5].confirm is .Some(_) && c.actions("clip:77").is_empty()
+        assert c.run("paste", id(4), "") == cae.Effect.Perform { action: "paste", item: id(4), value: "" }
+        assert c.perform("pin", id(1), "")? == .Refresh
+        c.look("")
+        assert rows_of(c, "")[0] == "Pinned|example.com/desktop|" && c.actions(id(1))[3].title == "Unpin"
+        assert c.perform("delete", id(4), "")? == .Refresh
+        c.look("")
+        assert c.view("").count() == 4 && c.view("").index_of(id(4)) is .None
+        assert c.perform("clear", id(5), "")? == .Refresh
+        assert std.sys.Fs.list(folder()?)?.len() == 1
+        assert c.perform("pin", id(1), "")? == .Refresh
+        c.look("")
+        assert rows_of(c, "") == ["Older|example.com/desktop|12 Jan"]
+        assert c.run("pause", "", "") == cae.Effect.Set { key: "clipboard.pause", value: "true" }
+        c.paused = true
+        assert c.run("pause", "", "") == cae.Effect.Set { key: "clipboard.pause", value: "false" }
+        assert c.view("").note == "Paused: new copies are not remembered."
+    }
+}
+
+test "the screen holds no more rows than a view may, and a search ends at its limit and says so" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        let c = Clipboard.new(MORNING, 0)
+        c.look("")
+        assert c.view("").count() == 0 && c.view("").note == ""
+        paste_in(.Text, "the oldest one", MORNING)?
+        for i in 0..cae.MAX_ITEMS {
+            paste_in(.Text, "made-up text $i", MORNING)?
+        }
+        c.look("")
+        assert c.view("").count() == cae.MAX_ITEMS && c.view("").note == "Only the newest are shown. Type to find older ones."
+        assert only(mut c, "oldest") == "clip:$MORNING"
+        for i in 0..MOST_SEARCHED / 65000 + 1 {
+            paste_in(.Text, "$i ${std.text.repeat("x", 65000)}", MORNING)?
+        }
+        assert only(mut c, "oldest") == "0 found" && c.view("oldest").note == "The oldest copies were not searched."
+        // What is pinned is searched all the same.
+        assert c.perform("pin", "clip:$MORNING", "")? == .Refresh
+        assert only(mut c, "oldest") == "clip:$MORNING"
+    }
+}

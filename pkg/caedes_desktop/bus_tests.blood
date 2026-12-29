@@ -1,0 +1,83 @@
+/// A bus in memory, for the tests of this package, and tests of reading what arrives.
+namespace cae.bus
+
+/// What the fake is told and asked.
+pub service Line {
+    /// What was asked, oldest first: tag, member, and the body's words.
+    fn sent() -> Vec<str>;
+    /// The body of the answer to the next `call`.
+    fn will_answer(body: Vec<str>);
+    fn break_bus();
+}
+
+priv struct Memory {
+    log: Vec<str>
+    answers: Vec<Message>
+    broken: bool
+}
+
+pub layer Raw.Fake: Raw, Line {
+    let state: std.sync.Mutex<Memory> = std.sync.Mutex.new(Memory { log: [], answers: [], broken: false })
+
+    fn fd() -> i32 { 0 - 1 }
+    fn wake(ms: i32) { state.with { mut s => s.log.push("wake $ms") } }
+    fn open(bus: i32) fails { cae.Failed } { state.with { mut s => s.log.push("open $bus") } }
+    fn close(bus: i32) { state.with { mut s => s.log.push("close $bus") } }
+    fn next() -> Option<Message> { .None }
+    fn call(target: str, body: Vec<str>, ms: i32) -> Message fails { cae.Failed } {
+        assert ms > 0 && ms <= 1000
+        note(state, target, body, 0)?
+        let answer = state.with { mut s => s.answers.try_remove(0) }
+        answer ?? fail cae.Failed { what: "no answer" }
+    }
+    fn send(bus: i32, target: str, body: Vec<str>, tag: u32, ms: i32) fails { cae.Failed } {
+        assert bus == SESSION || ms == 120000
+        note(state, target, body, tag)?
+    }
+    fn listen(rule: str, id: u32) fails { cae.Failed } { assert rule.starts_with("type='signal'") && id < 4 }
+    fn sent() -> Vec<str> { state.with { mut s => std.mem.replace(mut s.log, []) } }
+    fn will_answer(body: Vec<str>) { state.with { mut s => s.answers.push(reply(0, body)) } }
+    fn break_bus() { state.with { mut s => s.broken = true } }
+}
+
+priv fn note(m: std.sync.Mutex<Memory>, target: str, body: Vec<str>, tag: u32) fails { cae.Failed } {
+    let words: Vec<str> = ["$tag", target.split(" ")[3].clone()]
+    for w in body {
+        words.push(w.clone())
+    }
+    let line = std.text.join(words, " ")
+    let broken = m.with { mut s =>
+        s.log.push(line.clone())
+        s.broken
+    }
+    if broken {
+        fail cae.Failed { what: "out of reach" }
+    }
+}
+
+priv fn record(kind: str, bus: i32, token: u32, member: str, body: Vec<str>) -> Vec<u8> {
+    let words: Vec<str> = [kind.clone(), "$bus", "$token", member.clone(), ""]
+    for w in body {
+        words.push(w.clone())
+    }
+    words.push("")
+    std.bytes.of_str(std.text.join(words, "\0"))
+}
+
+pub fn signal(token: u32, body: Vec<str>) -> Message { message("1", SESSION, token, "", body) }
+pub fn reply(token: u32, body: Vec<str>) -> Message { message("2", SESSION, token, "", body) }
+pub fn fault(token: u32, name: str, why: str) -> Message { message("3", SESSION, token, name, [why.clone()]) }
+
+pub fn message(kind: str, bus: i32, token: u32, member: str, body: Vec<str>) -> Message {
+    decode(record(kind, bus, token, member, body)) ?? Message { kind: .Gone, bus: 9, token: 0, member: "", sig: "", body: [] }
+}
+
+test "a record is read word by word, and never past its end" {
+    let m = message("2", SYSTEM, 4294967295, "Name", ["-5", "h\u{e9}llo", "", "x"])
+    assert m.kind == .Reply && m.bus == SYSTEM && m.token == 4294967295 && m.member == "Name"
+    assert m.num()? == -5 && m.str()? == "h\u{e9}llo" && m.str()? == ""
+    assert (try m.num()).is_err() && (try m.str()).is_err()
+    for bad in ["", "2", "2\00\01\0\0", "9\00\01\0\0\0"] {
+        assert decode(std.bytes.of_str(bad)) is .None
+    }
+}

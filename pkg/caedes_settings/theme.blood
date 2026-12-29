@@ -1,0 +1,213 @@
+/// Themes: our own two, and the user's files in Vicinae's format. After src/server/src/theme/theme-parser.cpp
+/// and theme-file.cpp by the Vicinae contributors, GPL-3.0.
+namespace cae.theme
+
+pub const MAX_FILE: u64 = 65536
+/// Most themes in `list`. With `MAX_NAME` this keeps the list under 100 KB.
+pub const MAX_THEMES: u64 = 200
+/// Longest theme name and id that is kept, in bytes.
+pub const MAX_NAME: u64 = 60
+/// Most files looked at in one `list`, so that a folder full of something else costs little.
+priv const MAX_FILES: u64 = 1000
+/// Longest chain of `inherits`.
+priv const MAX_FAMILY: u64 = 4
+
+/// Least contrast of text with what is behind it (WCAG 2, level AA), and of shapes such as a switch.
+priv const TEXT: f64 = 4.5
+priv const SHAPE: f64 = 3.0
+
+/// Every theme: ours first, then the user's, by folder and name. A file that can't be used is left
+/// out, and so is one with the id of an earlier theme.
+pub fn list() -> Vec<cae.Swatch> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<cae.Swatch> = [swatch(cae.Theme {}), swatch(light())]
+    let files: u64 = 0
+    let dirs = folders()
+    for dir in dirs {
+        for e in std.sys.Fs.list(dir) ?? [] {
+            if out.len() >= MAX_THEMES || files >= MAX_FILES {
+                return out
+            }
+            let id = std.text.strip_suffix(e.name, ".toml") ?? ""
+            if e.kind == .Dir || !safe(id) || out.any({ s => s.id == id }) {
+                continue
+            }
+            files += 1
+            let found = try from_files(id, dirs)
+            if found is .Ok(t) {
+                out.push(swatch(t))
+            }
+        }
+    }
+    out
+}
+
+/// The theme with this id: ours, or a file from the user's folders.
+pub fn load(id: str) -> cae.Theme needs { std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    built_in(id) ?? from_files(id, folders())?
+}
+
+priv fn from_files(id: str, dirs: Vec<str>) -> cae.Theme needs { std.sys.Fs } fails { cae.Failed } {
+    let family: Vec<Palette> = [read_palette(id, read(id, dirs)?)?]
+    let seen: Vec<str> = [id.clone()]
+    while family.len() < MAX_FAMILY {
+        let parent = family[family.len() - 1].inherits.clone()
+        // A parent that is missing or broken leaves its colours to be derived.
+        if parent.is_empty() || seen.contains(parent) {
+            break
+        }
+        if built_in(parent) is .Some(t) {
+            family.push(as_palette(t))
+            break
+        }
+        let .Ok(text) = try read(parent, dirs) else { break }
+        let .Ok(p) = try read_palette(parent, text) else { break }
+        family.push(p)
+        seen.push(parent)
+    }
+    build(id, move family)?
+}
+
+priv fn read(id: str, dirs: Vec<str>) -> str needs { std.sys.Fs } fails { cae.Failed } {
+    if !safe(id) {
+        fail cae.Failed { what: "The theme in the settings can't be used: its name can't be a file name." }
+    }
+    for dir in dirs {
+        let text = cae.file.read("$dir/$id.toml", "file of the theme $id", MAX_FILE)?
+        if !text.is_empty() {
+            return text
+        }
+    }
+    fail cae.Failed { what: "There is no theme named $id." }
+}
+
+/// Ids name files, so one from the settings must not lead out of the theme folders.
+priv fn safe(id: str) -> bool {
+    !id.is_empty() && id.len() <= MAX_NAME && !id.starts_with(".") && !id.contains("/") && clean(id) == id
+}
+
+priv fn swatch(t: cae.Theme) -> cae.Swatch {
+    cae.Swatch { id: t.id.clone(), name: t.name.clone(), background: t.colors.background, selection: t.colors.selection, text: t.colors.text }
+}
+
+/// Where theme files may be: our folders, then those of the launcher whose format we read, so that
+/// the user's themes for it work here too. The app can watch these for changes.
+pub fn folders() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if (try cae.file.folder("XDG_CONFIG_HOME", ".config")) is .Ok(dir) {
+        out.push("$dir/themes")
+    }
+    let data: Vec<str> = []
+    if (try cae.file.base("XDG_DATA_HOME", ".local/share")) is .Ok(dir) {
+        data.push(dir.clone())
+    }
+    let shared = std.sys.Env.var("XDG_DATA_DIRS") ?? ""
+    for dir in (if shared.is_empty() { "/usr/local/share:/usr/share" } else { shared }).split(":") {
+        if dir.starts_with("/") && data.len() < 8 {
+            data.push(dir.clone())
+        }
+    }
+    for app in ["caedes", "vicinae"] {
+        for dir in data {
+            out.push("$dir/$app/themes")
+        }
+    }
+    out
+}
+
+/// The light counterpart of the default theme.
+pub fn light() -> cae.Theme {
+    cae.Theme {
+        id: "caedes-light"
+        name: "Bone"
+        dark: false
+        colors: cae.Colors {
+            background: 0xfff0ebe8
+            footer: 0xffe7e0dc
+            border: 0xffcfc3be
+            separator: 0xffdad0cb
+            text: 0xff241a1b
+            muted: 0xff685a5a
+            selection: 0xffc22039
+            on_selection: 0xffffffff
+            on_selection_muted: 0xffffe3e6
+            accent: 0xffc22039
+            accent_edge: 0xffb81b34
+            brand: 0xffc91f38
+            mark: 0xffb81b34
+            mark_on_selection: 0xffffe4b0
+            danger: 0xffa31228
+            danger_button: 0xffb5182e
+            keycap: 0xffdcd2cd
+            on_keycap: 0xff3d3032
+            chip: 0xffe4dbd7
+            surface: 0xfff9f6f4
+            surface_border: 0xffc4b4af
+            button: 0xffdfd5d0
+            track: 0xffcfc3be
+            switch_off: 0xff93827f
+            knob: 0xffffffff
+            scrim: 0x66000000
+            dim: 0x40000000
+        }
+    }
+}
+
+priv fn built_in(id: str) -> Option<cae.Theme> {
+    match id {
+        "caedes" => .Some(cae.Theme {})
+        "caedes-light" => .Some(light())
+        _ => .None
+    }
+}
+
+priv fn solid(family: [Palette], key: str, background: u32) -> u32 fails { cae.Failed } {
+    over(look_up(family, key)?, background)
+}
+
+/// Colours that can't be read are moved to the nearest that can, whatever the file says.
+priv fn build(id: str, move family: Vec<Palette>) -> cae.Theme fails { cae.Failed } {
+    let dark = family[0].dark
+    let background = look_up(family, "core.background")? | BLACK
+    let text = readable(solid(family, "text.default", background)?, [(background, TEXT)])
+    let selection = solid(family, "list.item.selection.background", background)?
+    let footer = calm(solid(family, "main_window.footer.background", background)?, background, text)
+    let muted = readable(solid(family, "text.muted", background)?, [(background, TEXT), (footer, TEXT)])
+    let surface = calm(solid(family, "input.background", background)?, background, text)
+    let keycap = mix(text, background, 130)
+    let button = calm(solid(family, "grid.item.background", background)?, background, text)
+    let accent = solid(family, "core.accent", background)?
+    cae.Theme {
+        id: id.clone()
+        name: family[0].name.clone()
+        dark
+        colors: cae.Colors {
+            background
+            footer
+            border: solid(family, "main_window.border", background)?
+            separator: mix(solid(family, "core.border", background)?, background, 700)
+            text
+            muted
+            selection
+            on_selection: readable(solid(family, "list.item.selection.foreground", background)?, [(selection, TEXT)])
+            on_selection_muted: readable(solid(family, "list.item.selection.secondary_foreground", background)?, [(selection, TEXT)])
+            accent: readable(accent, [(WHITE, SHAPE)])
+            accent_edge: readable(accent, [(background, SHAPE)])
+            brand: readable(cae.Colors {}.brand, [(background, SHAPE)])
+            mark: readable(accent, [(background, TEXT)])
+            mark_on_selection: readable(accent, [(selection, TEXT)])
+            danger: readable(solid(family, "text.danger", background)?, [(background, TEXT), (surface, TEXT)])
+            danger_button: readable(solid(family, "accents.red", background)?, [(WHITE, TEXT)])
+            keycap
+            on_keycap: readable(mix(text, background, 850), [(keycap, TEXT)])
+            chip: calm(solid(family, "input.background", background)?, background, muted)
+            surface
+            surface_border: solid(family, "input.border", background)?
+            button
+            track: mix(text, background, 200)
+            switch_off: readable(mix(text, background, 250), [(WHITE, SHAPE)])
+            knob: WHITE
+            scrim: if dark { 0x8c000000 } else { 0x66000000 }
+            dim: look_up(family, "main_window.dim")?
+        }
+    }
+}

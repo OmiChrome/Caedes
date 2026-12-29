@@ -1,0 +1,118 @@
+/// The app driven by fake input, with no window: see pkg/caedes_fake.
+namespace cae.app
+
+/// The world of these tests.
+pub bundle Fake = { cae.Shell.Fake, cae.Launcher.Fake, cae.render.Icons.Nothing, cae.windows.Raw.Fake, cae.bus.Raw.Fake, std.sys.Random.Live, std.sys.Fs.Empty, cae.shell.Watch.Fake, std.sys.Env.Empty }
+
+/// Press each of these in turn: `B`, `Enter`, `Ctrl+Shift+C`.
+priv fn press(mut a: App, keys: Vec<str>) needs { World } {
+    for combo in keys {
+        let mods = cae.Mods {}
+        let key = ""
+        for part in combo.split("+") {
+            match part {
+                "Ctrl" => mods.ctrl = true
+                "Shift" => mods.shift = true
+                _ => key = part.clone()
+            }
+        }
+        let text = if key.len() == 1 && mods == (cae.Mods {}) { key.lower() } else { "" }
+        a.event(cae.Event.Key { key, text, mods, held: false }, 1)
+    }
+}
+
+/// Three made-up applications and our own commands, sorted by title within their sections:
+/// Alpha, Beta, Gamma, then the commands by title, the last being Suspend.
+priv fn opened() -> App needs { World } fails { cae.Failed } {
+    let a = App {}
+    let apps: Vec<cae.apps.App> = []
+    for name in ["Alpha", "Beta", "Gamma"] {
+        let id = name.lower()
+        apps.push(cae.apps.App { id: "$id.desktop", name: name.clone(), exec: "$id --open", actions: [cae.apps.AppAction { id: "new", name: "New Window", exec: "$id --new" }] })
+    }
+    a.deck.home.fill(apps, [])
+    a.show(1)?
+    a.paint()?
+    a
+}
+
+test "power asks first, and a held Enter does not answer" {
+    provide { Fake } {
+        let a = opened()?
+        press(mut a, ["L", "O", "G"])
+        assert a.panel.selected() == "power:log-out"
+        press(mut a, ["Enter"])
+        assert a.panel.ui.ask is .Some(_)
+        press(mut a, ["Esc"])
+        assert a.panel.ui.ask is .None && cae.Seen.seen().is_empty()
+        press(mut a, ["Enter"])
+        a.event(cae.Event.Key { key: "Enter", text: "", mods: cae.Mods {}, held: true }, 1)
+        assert a.panel.ui.ask is .Some(_) && cae.Seen.seen().is_empty()
+        press(mut a, ["Enter"])
+        assert cae.Seen.seen() == ["power log-out"] && !cae.Shell.shown()
+    }
+}
+
+test "reopening soon shows the same search and item, later Home afresh" {
+    provide { Fake } {
+        let a = opened()?
+        press(mut a, ["Down", "Down"])
+        assert a.panel.selected() == "app:gamma.desktop"
+        press(mut a, ["Enter"])
+        a.show(3)?
+        // It has moved up, being used.
+        assert a.panel.selected() == "app:gamma.desktop" && a.panel.ui.at == 0
+        press(mut a, ["A", "Down"])
+        a.hide(1000000000)
+        a.show(2000000000)?
+        assert a.panel.ui.query == "a" && a.panel.ui.at == 1
+        a.hide(3000000000)
+        a.show(93000000000)?
+        assert a.panel.ui.query == "" && a.panel.ui.at == 0
+    }
+}
+
+test "a bus that never lets us in is given up" {
+    provide { Fake } {
+        let a = App {}
+        for _ in 0..9 {
+            let gone = cae.bus.message("4", cae.bus.SESSION, 0, "", [])
+            a.hear(mut gone, 1)
+        }
+        assert a.offline && a.tries == TRIES
+    }
+}
+
+test "clicks reach what they land on" {
+    provide { Fake } {
+        let a = opened()?
+        // The third row, at scale 1: header 61, section 32, two rows of 40.
+        a.event(.Click { x: 100, y: 61 + 32 + 90 }, 1)
+        assert cae.Seen.seen() == ["start gamma --open"]
+    }
+}
+
+test "editing never splits a character, and pasting never exceeds the limit" {
+    let s = "ab \u{e9}t\u{e9}"
+    assert edit(mut s, "Backspace", "", cae.Mods {}, MAX_QUERY) && s == "ab \u{e9}t"
+    assert edit(mut s, "Backspace", "", cae.Mods { ctrl: true }, MAX_QUERY) && s == "ab "
+    assert edit(mut s, "W", "", cae.Mods { ctrl: true }, MAX_QUERY) && s == ""
+    assert !edit(mut s, "Up", "", cae.Mods {}, MAX_QUERY)
+    provide { Fake } {
+        let a = opened()?
+        a.panel.ui.query = std.text.repeat("x", MAX_QUERY + 1)
+        a.panel.type_in(mut a.deck, "more")
+        assert a.panel.ui.query.len() == MAX_QUERY + 1
+    }
+}
+
+test "only changes that matter count" {
+    let w = Watch { fd: 0, on: [(1, Changed { settings: true }, "config.toml"), (1, Changed { themes: true }, "themes"), (2, Changed { themes: true }, ""), (3, Changed { apps: true }, ""), (4, Changed { apps: true }, "applications")] }
+    assert w.sort_out("1 config.toml\n") == Changed { settings: true }
+    assert w.sort_out("1 themes\n") == Changed { themes: true }
+    assert w.sort_out("1 .config.toml.swp\n2 nord.toml~\n3 mimeinfo.cache\n4 other\n4 a.desktop\n") == Changed {}
+    assert w.sort_out("2 nord.toml\n3 kde\n") == Changed { themes: true, apps: true }
+    assert w.sort_out("4 applications\n") == Changed { apps: true }
+    assert w.sort_out("9 config.toml\n\nrubbish\nx y\n") == Changed {}
+    assert w.sort_out("* \n") == ALL
+}

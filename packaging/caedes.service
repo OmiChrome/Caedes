@@ -1,0 +1,20 @@
+[Unit]
+Description=Caedes launcher
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+ExecStart=/usr/bin/caedes serve
+Restart=on-failure
+RestartSec=2
+# 3: another copy is already running.
+RestartPreventExitStatus=3
+MemoryHigh=64M
+Slice=app.slice
+# Applications started from the panel live on when Caedes stops.
+KillMode=process
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,108 @@
+/// The screens, seen by the panel as one. Home stays in memory; the others are filled only while the
+/// panel shows them.
+namespace cae.app
+
+pub struct Deck {
+    pub screen: cae.Screen = .Home
+    /// Whether the screen over Home is filled. The panel may hide and keep only its name.
+    pub open: bool = false
+    pub home: Home = Home {}
+    pub settings: cae.settings.Settings
+    pub windows: cae.windows.Windows
+    pub emoji: cae.emoji.Emoji
+    pub snippets: cae.snippets.Snippets
+    pub files: cae.files.Files
+    pub clipboard: cae.clip.Clipboard
+}
+
+pub fn Deck.new(move home: Home) -> Deck {
+    Deck {
+        home
+        settings: cae.settings.Settings.new(cae.Config {}, [], [])
+        windows: cae.windows.Windows.new([], [], [])
+        emoji: cae.emoji.Emoji.new([], 0)
+        snippets: cae.snippets.Snippets.new([], [], 0, 0, "")
+        files: cae.files.Files.new(0, 0)
+        clipboard: cae.clip.Clipboard.new(0, 0)
+    }
+}
+
+/// Give back what every other screen holds.
+pub fn Deck.close(mut c: Deck) {
+    let screen = c.screen
+    c = Deck { screen, ..Deck.new(std.mem.replace(mut c.home, Home {})) }
+}
+
+/// Whether this screen, over Home, is filled.
+pub fn Deck.shows(c: Deck, s: cae.Screen) -> bool {
+    c.open && c.screen == s
+}
+
+pub fn Deck.view(c: Deck, query: str) -> cae.View {
+    match c.screen {
+        .Home => c.home.view(query)
+        .Settings => c.settings.view(query)
+        .Windows => c.windows.view(query)
+        .Emoji => c.emoji.view(query)
+        .Snippets => c.snippets.view(query)
+        .Files => c.files.view(query)
+        .Clipboard => c.clipboard.view(query)
+    }
+}
+
+pub fn Deck.actions(c: Deck, item: str) -> Vec<cae.Action> {
+    match c.screen {
+        .Home => c.home.actions(item)
+        .Settings => c.settings.actions(item)
+        .Windows => c.windows.actions(item)
+        .Emoji => c.emoji.actions(item)
+        .Snippets => c.snippets.actions(item)
+        .Files => c.files.actions(item)
+        .Clipboard => c.clipboard.actions(item)
+    }
+}
+
+pub fn Deck.detail(c: Deck, item: str) -> Option<cae.Detail> {
+    match c.screen {
+        .Snippets => c.snippets.detail(item)
+        .Clipboard => c.clipboard.detail(item)
+        _ => .None
+    }
+}
+
+pub fn Deck.run(mut c: Deck, action: str, item: str, query: str) -> cae.Effect {
+    if action == "take-shortcut" { return .Take(item.clone()) }
+    match c.screen {
+        .Home => c.home.run(action, item, query)
+        .Settings => c.settings.run(action, item, query)
+        .Windows => c.windows.run(action, item, query)
+        .Emoji => {
+            let out = c.emoji.run(action, item, query)
+            // Counted for "Most used".
+            if out is .Paste(_) || (out is .Copy(_) && action == "copy") {
+                c.home.opened = item.clone()
+            }
+            out
+        }
+        .Snippets => c.snippets.run(action, item, query)
+        .Files => c.files.run(action, item, query)
+        .Clipboard => c.clipboard.run(action, item, query)
+    }
+}
+
+/// Before `view`, when the screen opens and when its search text or chip changed: read what it will show.
+pub fn Deck.prepare(mut c: Deck, query: str) needs { cae.Disk } {
+    match c.screen {
+        .Home => c.home.look(query)
+        .Files => c.files.look(query)
+        .Clipboard => c.clipboard.look(query)
+        _ => {}
+    }
+}
+
+/// Before `detail`, when another item is selected: read what the pane shows.
+pub fn Deck.point_at(mut c: Deck, item: str) needs { cae.Disk } {
+    if c.screen == .Clipboard {
+        c.clipboard.select(item)
+    }
+}

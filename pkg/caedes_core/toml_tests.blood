@@ -1,0 +1,37 @@
+namespace cae.toml
+
+priv fn one(raw: str) -> Value fails { Bad } {
+    parse("x = $raw")?.entries[0].value.clone()
+}
+
+test "what makes no sense is refused with its line" {
+    for text in [
+        "x", "x =", "x = 1 2", "x = \"a", "x = [1", "x = {a=1", "[x", "[[x]", "[]", "x = \"\\q\"", "x = \"\\ud800\"", "x = 2026-12-25", "x = nan"
+        "x = 1\nx = 2", "[a]\n[a]", "x = \"\u{1}\"", "= 1", "x = ${std.text.repeat("[", 60000)}", "x\u{0} = 1", "\u{0}"
+    ] {
+        assert (try parse(text)).is_err()
+    }
+    assert (try parse("a = 1\n\n[b]\nc = [\n1,\n2\nd = 4")) is .Err(e) && e.line == 7
+}
+
+test "an edit changes one value and nothing else" {
+    let text = "\u{feff}# top\na = 1 # keep\r\n[b] # head\n\n# c\nc = '''x\ny''' # also\n[[s]]\n[s.t]\n[[s]]\n[s.t]\nz=1"
+    let doc = parse(text)?
+    assert doc.set(text, 0, "a", "2") == text.replace("a = 1", "a = 2")
+    assert doc.set(text, 1, "c", "3") == text.replace("'''x\ny'''", "3")
+    assert doc.set(text, 0, "n", "3") == text.replace("keep\r\n", "keep\r\nn = 3\n")
+    assert doc.set(text, 2, "n", "3") == text.replace("[[s]]\n[s.t]\n[[s]]", "[[s]]\nn = 3\n[s.t]\n[[s]]")
+    assert doc.set(text, 5, "n", "3") == "$text\nn = 3\n"
+    assert parse("")?.set("", 0, "a", "1") == "a = 1\n"
+}
+
+test "any text survives being written and read" (seed: u64) {
+    let state = std.hash.xxh64("toml", seed)
+    let bits = ["\"", "\"\"\"", "\\", "\n", "\r\n", "\r", "\t", "\u{0}", "\u{7f}", "#", "[[x]]\n", " ", "\u{e9}", "\u{1f600}", "\u{feff}", "'''", "$$x", "a = 1\n"]
+    let text = ""
+    for round in 0u64..40 {
+        state = std.hash.xxh64("$state", round)
+        text.push(bits[state % bits.len()])
+        assert one(quote(text))? == Value.Text(text.clone())
+    }
+}

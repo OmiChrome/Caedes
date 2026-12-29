@@ -1,0 +1,11 @@
+/// The outside world in memory, for the tests of every package. Nothing here is part of the program.
+Package {
+    name: "caedes_fake"
+    // No C of its own: this is what lets it depend on packages that have some.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "caedes_core" }
+        Dep { name: "caedes_render", allow_ffi: true }
+        Dep { name: "caedes_shell", allow_ffi: true }
+    ]
+}

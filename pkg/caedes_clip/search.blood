@@ -1,0 +1,178 @@
+/// Finding items by a few letters, newest first, without holding more than one piece of the log.
+namespace cae.clip
+
+/// Bytes one search may look through, for pinned items and for the others each. 5,000 usual texts come to
+/// about 1 MB; past this limit the oldest are left out, and the screen says so.
+/// shortcut: a byte is taken to cost the same everywhere. Megabytes of random a and b, searched for a long
+/// word of a and b, take 10 to 20 ms; count near misses as well if that ever matters.
+priv const MOST_SEARCHED: u64 = 8 * 1024 * 1024
+/// An item in a file of its own costs as much time as this many bytes, and each byte in a list of files as
+/// much as so many others, since the paths must be decoded first.
+priv const OPENED: u64 = 4096
+priv const DECODED: u64 = 32
+/// Bytes of a title, and of the text it is made from.
+priv const TITLE: u64 = 160
+priv const TITLE_FROM: u64 = 512
+
+/// One item as a list shows it.
+priv struct Row {
+    id: u32
+    kind: Kind
+    pinned: bool
+    time: u32
+    title: str
+}
+
+priv struct Rows {
+    all: Vec<Row> = []
+    /// There are more than `cae.MAX_ITEMS`.
+    more: bool = false
+    /// The oldest ones were not searched.
+    cut: bool = false
+    left: u64 = MOST_SEARCHED
+}
+
+/// Pinned items, then all others, each newest first. `query` counts as it stands, small and capital
+/// letters A to Z alike; empty finds everything.
+priv fn search(query: str, only: Option<Kind>) -> (Rows, Rows) needs { Disk } fails { std.sys.IoError, cae.Failed } {
+    let log = Log.open()?
+    defer Log.close(move log)
+    let needle = std.text.ascii_lower_str(query.trim())
+    let found: Vec<Rows> = [Rows {}, Rows {}]
+    let w = log.walk()?
+    w.fold = !needle.is_empty()
+    while w.next(log)? is .Some(r) {
+        let at: u64 = if r.pinned { 0 } else { 1 }
+        if only is .Some(k) && r.kind != k || found[at].more {
+            continue
+        }
+        let cost = r.room()
+        if r.apart && r.kind != .Image {
+            cost = OPENED + std.num.min(r.len.to_u64(), SMALL) * (if r.kind == .Files { DECODED } else { 1 })
+        }
+        if w.fold && found[at].left == 0 {
+            found[at].cut = true
+            continue
+        }
+        found[at].left -= std.num.min(found[at].left, cost)
+        let .Some(title) = log.match_item(w, r, needle) else { continue }
+        // A failure while an item was copied again can leave it twice.
+        if found[at].all.any({ x => x.id == r.id }) {
+            continue
+        }
+        if found[at].all.len() == cae.MAX_ITEMS {
+            found[at].more = true
+            continue
+        }
+        found[at].all.push(Row { id: r.id, kind: r.kind, pinned: r.pinned, time: r.time, title })
+    }
+    let others = found.pop() ?? Rows {}
+    (found.pop() ?? Rows {}, others)
+}
+
+/// The title of an item that has the needle in it. One whose file can't be read is not there.
+priv fn Log.match_item(log: Log, w: Walk, r: Rec, needle: str) -> Option<str> needs { std.sys.Fs } {
+    if r.kind == .Image {
+        let title = picture_title(r)
+        let words = "$title image ${r.wide}x${r.high} ${picture_name(r.format)}"
+        return if std.text.ascii_lower_str(words).contains(needle) { .Some(title) } else { .None }
+    }
+    if !r.apart {
+        let from = r.at - w.from
+        let to = from + r.len.to_u64()
+        if !has(w.low, from, to, needle) {
+            return .None
+        }
+        return .Some(text_title(r, w.text(r)))
+    }
+    let most = if needle.is_empty() && r.kind != .Files { TITLE_FROM } else { SMALL }
+    let raw = log.content(r, most) ?? std.bytes.Bytes.new()
+    if r.kind == .Files {
+        raw = std.bytes.Bytes.from_vec(std.bytes.of_str(paths(raw)))
+    }
+    let low = std.bytes.Bytes.new()
+    if !needle.is_empty() {
+        lower(raw, mut low)
+    }
+    if raw.is_empty() || !has(low, 0, low.len(), needle) {
+        return .None
+    }
+    .Some(if r.kind != .Files {
+        text_title(r, raw)
+    } else if r.len.to_u64() > SMALL {
+        "Many files"
+    } else {
+        files_title(std.text.from_utf8_lossy(raw))
+    })
+}
+
+priv fn has(low: [u8], from: u64, to: u64, needle: str) -> bool {
+    needle.is_empty() || std.bytes.find(low, from, to, needle) < to
+}
+
+priv fn text_title(r: Rec, text: [u8]) -> str {
+    // Some texts start with a page of blank lines.
+    let part = std.bytes.trim_ascii_start(text)
+    part = part[0..std.num.min(part.len(), TITLE_FROM)]
+    if r.kind == .Link && after_scheme(part) is .Some(n) {
+        part = part[n..part.len()]
+    }
+    let line = one_line(part)
+    if r.kind == .Link && line.ends_with("/") { line[0..line.len() - 1].clone() } else { line }
+}
+
+/// White space and control characters become single spaces, and the rest is cut to `TITLE` bytes.
+priv fn one_line(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(TITLE)
+    let gap = false
+    for b in text {
+        if b <= ' ' || b == 127 {
+            gap = true
+            continue
+        }
+        if out.len() >= TITLE {
+            break
+        }
+        if std.mem.replace(mut gap, false) && !out.is_empty() {
+            out.push_byte(' ')
+        }
+        out.push_byte(b)
+    }
+    drawable(out)
+}
+
+/// Cut text without half a letter at its end, and without the marks that turn the direction of writing:
+/// `exe.txt` must not be shown for `txt.exe`.
+priv fn drawable(cut: [u8]) -> str {
+    let out = ""
+    for c in whole_letters(cut, true).chars() {
+        let turns = c == 0x061c || c == 0x200e || c == 0x200f || c >= 0x2028 && c <= 0x202e || c >= 0x2066 && c <= 0x2069
+        out.push_scalar(if turns { 0xfffd } else { c })
+    }
+    out
+}
+
+priv fn picture_title(r: Rec) -> str {
+    if r.wide == 0 { "${picture_name(r.format)} image" } else { "Image ${r.wide} \u{d7} ${r.high}" }
+}
+
+/// `report.pdf`, or `3 files from Downloads`. `names` has one path per line.
+priv fn files_title(names: str) -> str {
+    let all = names.split("\n")
+    let (from, name) = parted(all[0])
+    if all.len() == 1 {
+        return one_line(name)
+    }
+    let (_, folder) = parted(from)
+    if folder.is_empty() || all.any({ p => parted(p).0 != from }) {
+        return "${all.len()} files"
+    }
+    one_line("${all.len()} files from $folder")
+}
+
+/// The folder and the last part of a path; a folder's may end with a slash.
+priv fn parted(path: str) -> (str, str) {
+    let p: view str = if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1] } else { path[0..path.len()] }
+    let at = std.text.rfind(p, "/") ?? return ("", p.to_owned())
+    (p[0..at].clone(), p[at + 1..p.len()].clone())
+}

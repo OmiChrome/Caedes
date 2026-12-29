@@ -1,0 +1,305 @@
+/// One global shortcut, held by Plasma's KGlobalAccel, which in Plasma 6 is KWin itself.
+///
+/// Plasma keeps the user's choice, so nothing is kept here: the key asked for travels in the tag of
+/// each request, and comes back with the answer. Plasma does not stop one program taking the key of
+/// another, so every claim asks who has it first.
+namespace cae.keys
+
+pub enum Heard {
+    /// The shortcut was pressed.
+    Pressed
+    /// Nothing was changed, because `by` has this key.
+    Taken { by: str }
+    /// What Plasma holds for us now, as `key_name` writes it; empty for none. Sent when `change`
+    /// is done, when the user changed it in Plasma's settings, and when `start` finds another one there.
+    Set { shortcut: str }
+    /// Plasma's shortcut service came back, or came up. Call `start` again: presses come only once it
+    /// knows that we are here.
+    Back
+    /// What `start` or `change` asked for did not work. A sentence for the user.
+    Failed { what: str }
+}
+
+priv const SERVICE: str = "org.kde.kglobalaccel"
+priv const PLASMA: str = "org.kde.kglobalaccel /kglobalaccel org.kde.KGlobalAccel"
+priv const COMPONENT: str = "caedes"
+priv const ACTION: str = "toggle"
+/// What Plasma's settings offer as the default, whatever was chosen since. That Plasma has a default
+/// for us also tells that this action was claimed before.
+priv const DEFAULT: str = "Meta+Space"
+
+// What we listen to.
+priv const PRESSES: u32 = 1
+priv const OWNER: u32 = 2
+priv const CHANGES: u32 = 3
+
+// A tag holds a step in its top three bits and the key asked for in the other 29. The step is never 0,
+// so no tag looks like the small ones other packages use.
+priv const STEP: u32 = 0x20000000
+/// Was this action ever claimed?
+priv const FIND: u32 = 1
+/// Who has the key? Then claim it at start, on a change, or against its owner.
+priv const ASK: u32 = 2
+priv const ASK_CHANGE: u32 = 3
+priv const ASK_TAKE: u32 = 4
+/// What does Plasma hold now?
+priv const CLAIMED: u32 = 5
+priv const CHANGED: u32 = 6
+
+// Flags of `setShortcutKeys`.
+priv const PRESENT: u32 = 2
+priv const REPLACE: u32 = 6
+priv const AS_DEFAULT: u32 = 8
+
+/// Claims the shortcut, unless another program has it. A choice Plasma already holds for us wins,
+/// and is told as `Set`. May be called again at any time, and must be after `Back`.
+pub fn start(shortcut: str) needs { cae.bus.Raw } fails { cae.Failed } {
+    let code = wanted(shortcut)?
+    let up = try {
+        // Before registering, so that no press is missed.
+        cae.bus.Raw.listen("type='signal',sender='$SERVICE',path='/component/$COMPONENT',interface='org.kde.kglobalaccel.Component',member='globalShortcutPressed'", PRESSES)?
+        cae.bus.Raw.listen("type='signal',sender='org.freedesktop.DBus',path='/org/freedesktop/DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='$SERVICE'", OWNER)?
+        cae.bus.Raw.listen("type='signal',sender='$SERVICE',path='/kglobalaccel',interface='org.kde.KGlobalAccel',member='yourShortcutsChanged'", CHANGES)?
+        // Answered by the bus itself, so there is nothing slow to wait for.
+        let m = cae.bus.Raw.call("org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s", [SERVICE], 1000)?
+        m.num() ?? 0
+    } catch { cae.Failed { .. } => { fail offline() } }
+    if up == 0 {
+        fail cae.Failed { what: "Plasma's shortcut service is not running" }
+    }
+    ask("doRegister as", own_id(), 0)?
+    ask("defaultShortcutKeys as", own_id(), tag(FIND, code))?
+}
+
+/// Changes the shortcut; empty turns it off. `Set` or `Taken` follows. With `take`, which the user
+/// must have agreed to, its owner loses this key and keeps its others.
+pub fn change(shortcut: str, take: bool) needs { cae.bus.Raw } fails { cae.Failed } {
+    let code = wanted(shortcut)?
+    if code == 0 {
+        hold(0, REPLACE, tag(CHANGED, 0))?
+    } else {
+        find_owners(code, if take { ASK_TAKE } else { ASK_CHANGE })?
+    }
+}
+
+/// Takes in one message from the bus. `.None` when it is not for this package, or needs nothing done.
+pub fn handle(mut m: cae.bus.Message) -> Option<Heard> needs { cae.bus.Raw } {
+    let asked = m.token >= STEP
+    try {
+        match m.kind {
+            .Signal => signal(mut m)?
+            .Reply if asked => answered(mut m)?
+            .Error if asked => .Some(.Failed { what: refusal(mut m) })
+            _ => .None
+        }
+    } catch {
+        cae.Failed { what } => .Some(.Failed { what })
+        // Nobody waits for a signal, so a malformed one is dropped.
+        std.Malformed { .. } => {
+            if asked { .Some(.Failed { what: "The shortcut was not set: Plasma's answer made no sense" }) } else { .None }
+        }
+    }
+}
+
+// ---- what arrives ----
+
+priv fn signal(mut m: cae.bus.Message) -> Option<Heard> fails { std.Malformed } {
+    match m.token {
+        PRESSES => if m.str()? == COMPONENT && m.str()? == ACTION { .Some(.Pressed) } else { .None }
+        OWNER => {
+            let _ = m.str()?
+            let _ = m.str()?
+            if m.str()?.is_empty() { .None } else { .Some(.Back) }
+        }
+        // The user changed a shortcut in Plasma's settings: ours, or one of another program.
+        CHANGES => {
+            let id = [m.str()? for _i in 0..m.num()?]
+            if id.len() < 2 || id[0] != COMPONENT || id[1] != ACTION {
+                return .None
+            }
+            .Some(.Set { shortcut: key_name(chosen(sequences(mut m)?, 0)) })
+        }
+        _ => .None
+    }
+}
+
+priv fn answered(mut m: cae.bus.Message) -> Option<Heard> needs { cae.bus.Raw } fails { cae.Failed, std.Malformed } {
+    let step = m.token / STEP
+    let code = (m.token % STEP).to_i32()
+    if step == ASK || step == ASK_CHANGE || step == ASK_TAKE {
+        let others = owners(mut m)?
+        if others.len() > 0 && step != ASK_TAKE {
+            // Cut, since any program can choose its own name.
+            let by = if others[0][3].is_empty() { others[0][1].clone() } else { others[0][3].clone() }
+            return .Some(.Taken { by: by[0..by.floor_char_boundary(60)].clone() })
+        }
+        release(others, code)?
+        hold(key_code(DEFAULT) ?? 0, AS_DEFAULT, 0)?
+        if step == ASK {
+            hold(code, PRESENT, tag(CLAIMED, code))?
+        } else {
+            hold(code, REPLACE, tag(CHANGED, code))?
+        }
+        return .None
+    }
+    let keys = sequences(mut m)?
+    if step == FIND {
+        if keys.len() > 0 {
+            // Claimed before, so Plasma ignores this key and answers with the one it holds.
+            hold(code, PRESENT, tag(CLAIMED, code))?
+        } else if code != 0 {
+            find_owners(code, ASK)?
+        }
+        return .None
+    }
+    let now = chosen(keys, code)
+    if step == CLAIMED && now == code { .None } else { .Some(.Set { shortcut: key_name(now) }) }
+}
+
+// ---- what is asked ----
+
+priv fn tag(step: u32, code: i32) -> u32 {
+    step * STEP + code.to_u32()
+}
+
+priv fn ask(what: str, body: Vec<str>, t: u32) needs { cae.bus.Raw } fails { cae.Failed } {
+    if (try cae.bus.Raw.send(cae.bus.SESSION, "$PLASMA $what", body, t, 0)).is_err() {
+        fail offline()
+    }
+}
+
+priv fn find_owners(code: i32, step: u32) needs { cae.bus.Raw } fails { cae.Failed } {
+    let body: Vec<str> = []
+    put_keys(mut body, [code])
+    body.push("0")
+    ask("globalShortcutsByKey (ai)(i)", body, tag(step, code))?
+}
+
+/// Sets our key, or its default. Code 0 is no key.
+priv fn hold(code: i32, flags: u32, t: u32) needs { cae.bus.Raw } fails { cae.Failed } {
+    let body = own_id()
+    if code == 0 {
+        body.push("0")
+    } else {
+        body.push("1")
+        put_keys(mut body, [code])
+    }
+    body.push("$flags")
+    ask("setShortcutKeys asa(ai)u", body, t)?
+}
+
+/// Takes `code` from its owners. The list of owners shows only the start of each sequence, and an
+/// owner's other keys must not be lost, so all are read before anything changes. The user has just agreed
+/// to this and waits for it, so a short wait for Plasma does no harm.
+priv fn release(others: Vec<Vec<str>>, code: i32) needs { cae.bus.Raw } fails { cae.Failed, std.Malformed } {
+    let plans: Vec<Vec<str>> = []
+    for o in others {
+        let m = cae.bus.Raw.call("$PLASMA shortcutKeys as", o, 200) catch { cae.Failed { .. } => fail offline() }
+        let keep = [s.clone() for s in sequences(mut m)? if s[0] != code || s.len() > 1]
+        let body = o.clone()
+        body.push("${keep.len()}")
+        for s in keep {
+            put_keys(mut body, s)
+        }
+        plans.push(body)
+    }
+    for body in plans {
+        ask("setForeignShortcutKeys asa(ai)", body, 0)?
+    }
+}
+
+// ---- the parts of messages ----
+
+/// Component, action, and both as shown in Plasma's settings.
+priv fn own_id() -> Vec<str> {
+    ["4", COMPONENT, ACTION, "Caedes", "Open or close Caedes"]
+}
+
+/// Qt sends every sequence as four numbers, unused ones 0.
+priv fn put_keys(mut body: Vec<str>, keys: [i32]) {
+    body.push("4")
+    for i in 0u64..4 {
+        body.push(if i < keys.len() { "${keys[i]}" } else { "0" })
+    }
+}
+
+/// Every sequence that has a key, without the unused numbers.
+priv fn sequences(mut m: cae.bus.Message) -> Vec<Vec<i32>> fails { std.Malformed } {
+    let out: Vec<Vec<i32>> = []
+    for _i in 0..m.num()? {
+        let keys: Vec<i32> = []
+        for _j in 0..m.num()? {
+            let code = m.num()?
+            if code != 0 {
+                keys.push(code.to_i32())
+            }
+        }
+        if keys.len() > 0 {
+            out.push(move keys)
+        }
+    }
+    out
+}
+
+/// The key to show. Plasma can hold several, in an order that changes when KWin restarts, so this is
+/// the one asked for if it is there, and else always the same one of them.
+priv fn chosen(all: Vec<Vec<i32>>, want: i32) -> i32 {
+    let least: i32 = 0
+    for s in all {
+        if s[0] == want {
+            return want
+        }
+        if least == 0 || s[0] < least {
+            least = s[0]
+        }
+    }
+    least
+}
+
+/// The owners of a key, each as the words of its id: 4, component, action, and both as shown.
+priv fn owners(mut m: cae.bus.Message) -> Vec<Vec<str>> fails { std.Malformed } {
+    let out: Vec<Vec<str>> = []
+    for _i in 0..m.num()? {
+        let (action, action_label, component, component_label) = (m.str()?, m.str()?, m.str()?, m.str()?)
+        // Its context and the context's label, its keys, and its default keys.
+        let _ = (m.str()?, m.str()?)
+        for _list in 0..2 {
+            for _j in 0..m.num()? {
+                let _ = m.num()?
+            }
+        }
+        if component != COMPONENT {
+            out.push(["4", component, action, component_label, action_label])
+        }
+    }
+    out
+}
+
+// ---- failures ----
+
+priv fn wanted(shortcut: str) -> i32 fails { cae.Failed } {
+    if shortcut.is_empty() {
+        return 0
+    }
+    let .Some(code) = key_code(shortcut) else {
+        fail cae.Failed { what: "`$shortcut` is not a shortcut Caedes knows" }
+    }
+    if !usable(code) {
+        fail cae.Failed { what: "`$shortcut` needs Meta, Ctrl or Alt with it, or it could not be typed any more" }
+    }
+    code
+}
+
+/// Why Plasma refused.
+priv fn refusal(mut m: cae.bus.Message) -> str {
+    for silent in ["NoReply", "ServiceUnknown", "NameHasNoOwner", "Disconnected"] {
+        if m.member == "org.freedesktop.DBus.Error.$silent" {
+            return offline().what
+        }
+    }
+    "The shortcut was not set: ${cae.bus.reason(mut m)}"
+}
+
+priv fn offline() -> cae.Failed {
+    cae.Failed { what: "Plasma's shortcut service does not answer" }
+}

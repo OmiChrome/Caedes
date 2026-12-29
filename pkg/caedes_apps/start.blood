@@ -1,0 +1,134 @@
+/// Starting programs. Nothing here goes through a shell.
+namespace cae.apps
+
+pub shareable extern service Sys {
+    /// Gives the next program started the right to take the focus. Used once.
+    fn token(s: [u8]) = "cae_apps_token";
+    fn start(file: [u8], args: [u8], dir: [u8], unit: [u8]) -> i32 = "cae_apps_start";
+}
+
+/// Starts programs detached, each in its own systemd scope when possible, never through a shell.
+pub layer Start: cae.Launcher needs { Sys, std.sys.Fs, std.sys.Env } {
+    fn start(what: cae.Launch) fails { cae.Failed } {
+        run(what)?
+    }
+    fn open_uri(uri: str) fails { cae.Failed } {
+        if !is_plain_uri(uri) {
+            fail cae.Failed { what: "This address can't be opened" }
+        }
+        run(cae.Launch { argv: ["xdg-open", uri.clone()] })?
+    }
+}
+
+/// Gives each program the right to take the focus from our window, then starts it with the layer below.
+pub layer Focused: cae.Launcher needs { cae.Launcher, cae.Focus, Sys } {
+    fn start(what: cae.Launch) fails { cae.Failed } {
+        Sys.token(cae.Focus.token(what.app))
+        cae.Launcher.start(what)?
+    }
+    fn open_uri(uri: str) fails { cae.Failed } {
+        Sys.token(cae.Focus.token(""))
+        cae.Launcher.open_uri(uri)?
+    }
+}
+
+priv fn run(what: cae.Launch) needs { Sys, std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    if what.argv.is_empty() || what.argv[0].is_empty() {
+        fail cae.Failed { what: "There is no program to start" }
+    }
+    // Checked before the terminal hides it: a window that closes at once explains nothing.
+    let file = need_program(what.argv[0], what.dir)?
+    let argv = what.argv.clone()
+    if what.terminal {
+        argv = in_terminal(what.argv, what.dir)?
+        file = need_program(argv[0], what.dir)?
+    }
+    let args = std.bytes.Bytes.new()
+    for a in argv {
+        if a.contains("\0") {
+            fail cae.Failed { what: "The command holds a character that can't be passed on" }
+        }
+        args.push_str(a)
+        args.push_byte(0)
+    }
+    let code = Sys.start(file, args, what.dir, scope_name(if what.app.is_empty() { what.argv[0] } else { what.app }))
+    if code != 0 {
+        fail cae.Failed { what: "${what.argv[0]} could not be started: ${reason(code)}" }
+    }
+}
+
+/// Text that `xdg-open` can't take for an option, or a terminal for commands.
+pub fn is_plain_uri(uri: str) -> bool {
+    for b in std.bytes.of_str(uri) {
+        if b < 32 || b == 127 {
+            return false
+        }
+    }
+    !uri.is_empty() && !uri.starts_with("-")
+}
+
+/// `dir` is where the program will run: `./game` is looked for there.
+priv fn need_program(name: str, dir: str) -> str needs { std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    let there = name.contains("/") && !name.starts_with("/") && !dir.is_empty()
+    match find_program(if there { std.path.join(dir, name) } else { name.clone() }) {
+        .Found(path) => path
+        .Locked => fail cae.Failed { what: "$name is not marked as a program" }
+        .Missing => fail cae.Failed { what: "$name is not installed" }
+    }
+}
+
+priv fn reason(errno: i32) -> str {
+    match errno {
+        2 => "a program it needs is missing"
+        7 => "the command is too long"
+        8 => "it is not a program for this computer"
+        13 => "you may not run it"
+        11 | 12 => "the system is short of memory"
+        _ => "system error $errno"
+    }
+}
+
+/// Put the user's terminal in front of a command: KDE's setting, then `konsole`, then `xterm`.
+pub fn in_terminal(argv: Vec<str>, dir: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    for line in [kde_setting("General", "TerminalApplication"), "konsole", "xterm"] {
+        let out = split_exec(line, "", "", "")
+        if out.is_empty() || !(find_program(out[0]) is .Found(_)) {
+            continue
+        }
+        let short = std.path.file_name(out[0]) ?? out[0].clone()
+        if short == "konsole" && !dir.is_empty() {
+            out.push("--workdir")
+            out.push(dir.clone())
+        }
+        // GNOME's terminal takes one argument after `-e` and splits it itself.
+        out.push(if short == "gnome-terminal" { "--" } else { "-e" })
+        for a in argv {
+            out.push(a.clone())
+        }
+        return out
+    }
+    fail cae.Failed { what: "No terminal program is installed" }
+}
+
+/// `app-caedes-ID`, as systemd asks for names of applications: letters it does not allow, and the dash
+/// between the parts, are written as `\x2d`. A unique end is added when the program starts.
+pub fn scope_name(id: str) -> str {
+    let name = std.path.file_name(id) ?? ""
+    if name.ends_with(".desktop") {
+        name = name[0..name.len() - 8].clone()
+    }
+    let out = "app-caedes-"
+    for b in std.bytes.of_str(name) {
+        // systemd allows 255 bytes in all.
+        if out.len() > 180 {
+            break
+        }
+        if b < 128 && (std.text.is_ascii_alnum(b) || b == '_' || b == '.' || b == ':') {
+            out.push_byte(b)
+        } else {
+            out.push("\\x")
+            out.push_hex_u64(b.to_u64(), 2)
+        }
+    }
+    out
+}

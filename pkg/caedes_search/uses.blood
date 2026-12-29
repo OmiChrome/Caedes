@@ -1,0 +1,80 @@
+/// What was opened how often, for ranking. The app keeps it in a small text file.
+namespace cae.search
+
+/// Entries kept, and the longest id counted, in bytes. That is 160 KB at worst, in memory and on disk,
+/// and some 30 KB with the ids that applications have.
+priv const MAX_USES: u64 = 500
+priv const MAX_ID: u64 = 256
+
+/// Record one opening. Keeps at most 500 entries, dropping the least used.
+pub fn used(mut uses: Vec<cae.Use>, id: str, now: u64) {
+    if id.len() > MAX_ID {
+        return
+    }
+    for u in mut uses {
+        if u.id == id {
+            u.count = if u.count == std.u32.MAX { u.count } else { u.count + 1 }
+            u.last = now
+            return
+        }
+    }
+    while uses.len() >= MAX_USES {
+        let worst: u64 = 0
+        for i in 1..uses.len() {
+            if weight(uses[i], now) < weight(uses[worst], now) {
+                worst = i
+            }
+        }
+        let _ = uses.remove(worst) ?? return
+    }
+    uses.push(cae.Use { id: id.clone(), count: 1, last: now })
+}
+
+/// How much an entry is used, 0 to 1: opened often, and lately. From `fuzzy::frecency` in
+/// src/lib/fuzzy/include/fuzzy/fuzzy-searchable.hpp by the Vicinae contributors, GPL-3.0.
+pub fn weight(u: cae.Use, now: u64) -> f64 {
+    let often = 5.0 * std.f64.ln(1.0 + u.count.to_f64() * 0.1)
+    // A clock set back must not make an entry newer than new.
+    let days = if now > u.last { (now - u.last).to_f64() / 86400.0 } else { 0.0 }
+    let lately = 10.0 * std.f64.exp(-days / 30.0)
+    std.f64.min(25.0, often + lately) / 25.0
+}
+
+/// One line for each entry: `COUNT LAST ID`.
+pub fn print_uses(uses: Vec<cae.Use>) -> str {
+    let out = ""
+    for u in uses {
+        // An id with a line break would read back as something else.
+        if !u.id.is_empty() && !u.id.contains("\n") && !u.id.contains("\r") {
+            out.push("${u.count} ${u.last} ${u.id}\n")
+        }
+    }
+    out
+}
+
+/// Skips lines it can't read, repeated ids, and all past the first 500.
+pub fn parse_uses(text: str) -> Vec<cae.Use> {
+    let out: Vec<cae.Use> = []
+    let seen: Set<str> = Set.new()
+    let at: u64 = 0
+    while at < text.len() && out.len() < MAX_USES {
+        let end = text.find_from("\n", at) ?? text.len()
+        if parse_use(text[at..end]) is .Some(u) && seen.insert(u.id.clone()) {
+            out.push(u.clone())
+        }
+        at = end + 1
+    }
+    out
+}
+
+priv fn parse_use(line: str) -> Option<cae.Use> {
+    let a = line.find(" ") ?? return .None
+    let b = line.find_from(" ", a + 1) ?? return .None
+    let count = std.text.parse_u64(line[0..a]) ?? 0
+    let last = std.text.parse_u64(line[a + 1..b]) ?? return .None
+    let id = line[b + 1..line.len()].trim()
+    if count == 0 || count > std.u32.MAX.to_u64() || id.is_empty() || id.len() > MAX_ID {
+        return .None
+    }
+    .Some(cae.Use { id, count: count.to_u32(), last })
+}

@@ -1,0 +1,408 @@
+/// A small TOML reader and editor for the files that the user may write by hand: settings, themes and
+/// snippets. It knows groups, lists of groups, texts, numbers, switches, lists and inline tables, but no
+/// dates. An edit changes only the bytes of one value, so comments and everything else stay.
+namespace cae.toml
+
+@derive(Eq)
+pub enum Value {
+    Text(str)
+    Whole(i64)
+    Real(f64)
+    Switch(bool)
+    List(Vec<Value>)
+    Table(Vec<(str, Value)>)
+}
+
+/// One `key = value`.
+pub struct Entry {
+    /// Which header it is below: its place in `Doc.headers`.
+    pub under: u64
+    pub key: str
+    pub value: Value
+    pub line: u64
+    /// Where the value stands in the text, and where its line starts.
+    pub from: u64
+    pub to: u64
+    pub start: u64
+    /// The value has comments inside, between the entries of a list.
+    pub notes: bool
+}
+
+pub struct Header {
+    /// The name between the brackets; empty for what comes before the first header.
+    pub name: str
+    /// Written as `[[name]]`.
+    pub many: bool
+    pub line: u64
+    pub start: u64
+    /// Where the line after it starts.
+    pub to: u64
+}
+
+pub struct Doc {
+    pub headers: Vec<Header> = []
+    pub entries: Vec<Entry> = []
+}
+
+pub struct Bad {
+    pub line: u64
+    pub why: str
+}
+
+priv const DEEPEST: u64 = 8
+/// Most entries in a group, and most groups: finding the same name twice compares each with all others.
+priv const MOST: u64 = 5000
+
+priv struct Reader {
+    text: str
+    at: u64 = 0
+    line: u64 = 1
+    notes: bool = false
+}
+
+pub fn parse(text: str) -> Doc fails { Bad } {
+    let r = Reader { text: text.clone() }
+    let doc = Doc { headers: [Header { name: "", many: false, line: 1, start: 0, to: 0 }] }
+    // Entries of the group that is being read start here.
+    let first: u64 = 0
+    // And the headers that belong together here: `[a.b]` may come again below the next `[[a]]`.
+    let since: u64 = 0
+    // Some editors put a byte order mark first.
+    let _ = r.skip("\u{feff}")
+    doc.headers[0].to = r.at
+    loop {
+        r.blank(true)
+        let start = r.at
+        let line = r.line
+        if r.peek() == 0 {
+            if r.at < text.len() {
+                fail r.bad("holds a zero byte")
+            }
+            return doc
+        }
+        while start > 0 && text.byte(start - 1) != '\n' {
+            start -= 1
+        }
+        if r.skip("[") {
+            let many = r.skip("[")
+            let name = r.key()?
+            if !r.skip(if many { "]]" } else { "]" }) {
+                fail r.bad("the header has no end")
+            }
+            r.end()?
+            if many {
+                since = doc.headers.len()
+            }
+            for i in since..doc.headers.len() {
+                if doc.headers[i].name == name || i - since > MOST {
+                    fail Bad { line, why: "the group [$name] is there twice, or there are too many" }
+                }
+            }
+            doc.headers.push(Header { name, many, line, start, to: r.at })
+            first = doc.entries.len()
+            continue
+        }
+        let key = r.key()?
+        if !r.skip("=") {
+            fail r.bad("= is missing after $key")
+        }
+        r.blank(false)
+        let from = r.at
+        r.notes = false
+        let value = r.value(0)?
+        let notes = r.notes
+        let to = r.at
+        r.end()?
+        for i in first..doc.entries.len() {
+            if doc.entries[i].key == key || i - first > MOST {
+                fail Bad { line, why: "$key is there twice, or there are too many" }
+            }
+        }
+        doc.entries.push(Entry { under: doc.headers.len() - 1, key, value, line, from, to, start, notes })
+    }
+}
+
+/// The text with `raw` as the value of `key` below the header `under`.
+pub fn Doc.set(d: Doc, text: str, under: u64, key: str, raw: str) -> str {
+    let at = d.headers[under].to
+    for e in d.entries {
+        if e.under != under {
+            continue
+        }
+        if e.key == key {
+            return "${text[0..e.from]}$raw${text[e.to..text.len()]}"
+        }
+        at = line_end(text, e.to)
+    }
+    let gap = if at > 0 && text.byte(at - 1) != '\n' { "\n" } else { "" }
+    "${text[0..at]}$gap$key = $raw\n${text[at..text.len()]}"
+}
+
+/// The text without the line, or lines, of this entry.
+pub fn cut(text: str, e: Entry) -> str {
+    "${text[0..e.start]}${text[line_end(text, e.to)..text.len()]}"
+}
+
+/// Where the line that holds this place ends, past its line break.
+pub fn line_end(text: str, from: u64) -> u64 {
+    let nl = std.bytes.find_byte(text, from, text.len(), '\n')
+    std.num.min(nl + 1, text.len())
+}
+
+/// A text as TOML writes it. One of several lines is written over several, to be read in the file.
+pub fn quote(text: str) -> str {
+    let long = text.contains("\n")
+    let out = if long { "\"\"\"\n" } else { "\"" }
+    for c: u32 in text.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\t' => out.push("\t")
+            '\n' if long => out.push("\n")
+            _ if c < 32 || c == 127 => out.push("\\u00${std.text.fmt_hex_u64(c.to_u64(), 2)}")
+            _ => out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push(if long { "\"\"\"" } else { "\"" })
+    out
+}
+
+priv fn Reader.bad(r: Reader, why: str) -> Bad {
+    Bad { line: r.line, why: why.clone() }
+}
+
+/// The next byte, or 0 at the end.
+priv fn Reader.peek(r: Reader) -> u8 {
+    if r.at < r.text.len() { r.text.byte(r.at) } else { 0 }
+}
+
+/// Past spaces, and with `lines` also past line breaks and comments.
+priv fn Reader.blank(mut r: Reader, lines: bool) {
+    loop {
+        match r.peek() {
+            ' ' | '\t' | '\r' => r.at += 1
+            '\n' if lines => {
+                r.at += 1
+                r.line += 1
+            }
+            '#' if lines => {
+                r.notes = true
+                r.at = std.bytes.find_byte(r.text, r.at, r.text.len(), '\n')
+            }
+            _ => return
+        }
+    }
+}
+
+/// Past spaces and `mark`, if that is next.
+priv fn Reader.skip(mut r: Reader, mark: str) -> bool {
+    r.blank(false)
+    if !std.text.matches_at(r.text, r.at, mark) {
+        return false
+    }
+    r.at += mark.len()
+    true
+}
+
+/// Nothing but a comment may follow on this line.
+priv fn Reader.end(mut r: Reader) fails { Bad } {
+    r.blank(false)
+    if r.peek() == '#' {
+        r.at = std.bytes.find_byte(r.text, r.at, r.text.len(), '\n')
+    }
+    if r.at < r.text.len() && r.peek() != '\n' {
+        fail r.bad("there is something after the value")
+    }
+    if r.at < r.text.len() {
+        r.at += 1
+        r.line += 1
+    }
+}
+
+priv fn is_word(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-'
+}
+
+/// `a.b.c`; a part may stand in quotes.
+priv fn Reader.key(mut r: Reader) -> str fails { Bad } {
+    let out = ""
+    loop {
+        r.blank(false)
+        if r.peek() == '"' || r.peek() == '\'' {
+            out.push(r.quoted()?)
+        } else {
+            let from = r.at
+            while is_word(r.peek()) {
+                r.at += 1
+            }
+            if r.at == from {
+                fail r.bad("a name is missing")
+            }
+            out.push(r.text[from..r.at])
+        }
+        if !r.skip(".") {
+            return out
+        }
+        out.push(".")
+    }
+}
+
+priv fn Reader.value(mut r: Reader, depth: u64) -> Value fails { Bad } {
+    if depth > DEEPEST {
+        fail r.bad("the lists are nested too deeply")
+    }
+    match r.peek() {
+        '"' | '\'' => .Text(r.quoted()?)
+        '[' => {
+            r.at += 1
+            let items: Vec<Value> = []
+            loop {
+                r.blank(true)
+                if r.skip("]") {
+                    return .List(items)
+                }
+                items.push(r.value(depth + 1)?)
+                r.blank(true)
+                if !r.skip(",") && r.peek() != ']' {
+                    fail r.bad("the list has no end")
+                }
+            }
+        }
+        '{' => {
+            r.at += 1
+            let items: Vec<(str, Value)> = []
+            loop {
+                r.blank(true)
+                if r.skip("}") {
+                    return .Table(items)
+                }
+                let key = r.key()?
+                if !r.skip("=") {
+                    fail r.bad("= is missing after $key")
+                }
+                r.blank(false)
+                items.push((key, r.value(depth + 1)?))
+                r.blank(true)
+                if !r.skip(",") && r.peek() != '}' {
+                    fail r.bad("the table in { } has no end")
+                }
+            }
+        }
+        _ => r.word()?
+    }
+}
+
+/// `true`, `false` or a number.
+priv fn Reader.word(mut r: Reader) -> Value fails { Bad } {
+    let from = r.at
+    while is_word(r.peek()) || r.peek() == '+' || r.peek() == '.' {
+        r.at += 1
+    }
+    let word = r.text[from..r.at].clone().replace("_", "")
+    if word == "true" || word == "false" {
+        return .Switch(word == "true")
+    }
+    let whole: Option<i64> = try std.num.parse_i64(word)
+    if whole is .Some(n) {
+        return .Whole(n)
+    }
+    if (try std.num.parse_f64(word)) is .Ok(f) && std.f64.is_finite(f) {
+        return .Real(f)
+    }
+    fail r.bad(if word.is_empty() { "a value is missing" } else { "a text must stand in quotes" })
+}
+
+/// A text in single or double quotes, or in three of them over several lines.
+priv fn Reader.quoted(mut r: Reader) -> str fails { Bad } {
+    let mark = r.peek()
+    let one = if mark == '"' { "\"" } else { "'" }
+    let line = r.line
+    let long = r.skip("$one$one$one")
+    if long {
+        // A line break right after the quotes does not count.
+        let _ = r.skip("\r")
+        if r.peek() == '\n' {
+            r.at += 1
+            r.line += 1
+        }
+    } else {
+        r.at += 1
+    }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let c = r.peek()
+        if long && std.text.matches_at(r.text, r.at, "$one$one$one") {
+            r.at += 3
+            // Up to two more quotes belong to the text.
+            for _ in 0..2 {
+                if r.peek() == mark {
+                    out.push_byte(mark)
+                    r.at += 1
+                }
+            }
+            break
+        }
+        if !long && c == mark {
+            r.at += 1
+            break
+        }
+        if c == 0 || c == '\n' && !long {
+            fail Bad { line, why: "the text has no closing quotes" }
+        }
+        r.at += 1
+        if c == '\\' && mark == '"' {
+            r.escape(mut out, long)?
+            continue
+        }
+        if c == '\n' {
+            r.line += 1
+        } else if c < 32 && c != '\t' && c != '\r' || c == 127 {
+            fail r.bad("the text holds a control character")
+        }
+        out.push_byte(c)
+    }
+    out.to_str() ?? fail r.bad("the text is not plain UTF-8")
+}
+
+priv fn Reader.escape(mut r: Reader, mut out: std.bytes.Bytes, long: bool) fails { Bad } {
+    let c = r.peek()
+    r.at += 1
+    let digits: u64 = match c {
+        'b' => { out.push_byte(8); return }
+        't' => { out.push_byte('\t'); return }
+        'n' => { out.push_byte('\n'); return }
+        'f' => { out.push_byte(12); return }
+        'r' => { out.push_byte('\r'); return }
+        'e' => { out.push_byte(27); return }
+        '"' | '\\' => { out.push_byte(c); return }
+        'x' => 2
+        'u' => 4
+        'U' => 8
+        // At the end of a line it joins the next one to this.
+        ' ' | '\t' | '\r' | '\n' if long => {
+            r.at -= 1
+            let line = r.line
+            while r.peek() == ' ' || r.peek() == '\t' || r.peek() == '\r' || r.peek() == '\n' {
+                if r.peek() == '\n' {
+                    r.line += 1
+                }
+                r.at += 1
+            }
+            if r.line == line {
+                fail r.bad("a \\ must be written as \\\\")
+            }
+            return
+        }
+        _ => fail r.bad("a \\ must be written as \\\\")
+    }
+    let v: u32 = 0
+    for _ in 0..digits {
+        let .Some(d) = std.enc.hex_nibble(r.peek()) else { fail r.bad("a \\u needs hexadecimal digits") }
+        v = v << 4 | d.to_u32()
+        r.at += 1
+    }
+    if v > 0x10ffff || v >= 0xd800 && v < 0xe000 {
+        fail r.bad("there is no such character")
+    }
+    out.push_str(std.text.from_scalar(v))
+}

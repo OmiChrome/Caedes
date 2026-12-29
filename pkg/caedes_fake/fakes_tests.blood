@@ -1,0 +1,149 @@
+/// In-memory services for tests. Each records what was asked of it.
+namespace cae
+
+/// What the fakes saw, oldest first.
+pub service Seen {
+    fn seen() -> Vec<str>;
+    /// Make every later request fail with this message; empty makes them work again.
+    fn break_with(what: str);
+}
+
+priv struct FakeState {
+    priv log: Vec<str>
+    priv broken: str
+}
+
+priv fn note(m: std.sync.Mutex<FakeState>, move line: str) fails { Failed } {
+    let broken = m.with { mut s =>
+        s.log.push(line.clone())
+        s.broken.clone()
+    }
+    if !broken.is_empty() {
+        fail Failed { what: broken }
+    }
+}
+
+pub layer Launcher.Fake: Launcher, Power, Clip, Paste, Desktop, Seen {
+    let state: std.sync.Mutex<FakeState> = std.sync.Mutex.new(FakeState { log: [], broken: "" })
+
+    fn start(what: Launch) fails { Failed } {
+        let line = std.text.join(what.argv, " ")
+        note(state, "start $line")?
+    }
+    fn open_uri(uri: str) fails { Failed } {
+        note(state, "open $uri")?
+    }
+    fn ask(op: PowerOp) fails { Failed } {
+        note(state, "power ${op.name()}")?
+    }
+    fn put_text(text: str) fails { Failed } {
+        note(state, "copy $text")?
+    }
+    fn put_as(format: str, text: str) fails { Failed } {
+        note(state, "copy $format $text")?
+    }
+    fn put_file(format: str, path: str) fails { Failed } {
+        note(state, "copy file $format $path")?
+    }
+    fn own(most: u64) -> str {
+        let _ = most
+        ""
+    }
+    fn can() -> bool {
+        state.with { mut s => s.broken.is_empty() }
+    }
+    fn ready() fails { Failed } {
+        note(state, "ready")?
+    }
+    fn keys(terminal: bool) fails { Failed } {
+        note(state, "paste $terminal")?
+    }
+    fn claim(shortcut: str) fails { Failed } {
+        note(state, "claim $shortcut")?
+    }
+    fn change(shortcut: str, take: bool) fails { Failed } {
+        note(state, "${if take { "take" } else { "change" }} $shortcut")?
+    }
+    fn tray(on: bool) fails { Failed } {
+        note(state, "tray $on")?
+    }
+    fn at_login(on: bool) fails { Failed } {
+        note(state, "login $on")?
+    }
+    fn seen() -> Vec<str> {
+        state.with { mut s => s.log.clone() }
+    }
+    fn break_with(what: str) {
+        state.with { mut s => s.broken = what.clone() }
+    }
+}
+
+/// The panel's window, in memory. Every letter is half as wide as its size.
+pub service Screenless {
+    /// There is no display from now on.
+    fn unplug();
+}
+
+@derive(Copy)
+priv struct Shown {
+    up: bool = false
+    unplugged: bool = false
+}
+
+pub layer Shell.Fake: Shell, Screenless {
+    let state: std.sync.Mutex<Shown> = std.sync.Mutex.new(Shown {})
+
+    fn show(width: i32, height: i32, dim: u32) fails { Failed } {
+        if state.with({ mut s => s.unplugged }) {
+            fail Failed { what: "no display for $width by $height over $dim" }
+        }
+        state.with { mut s => s.up = true }
+    }
+    fn hide() { state.with { mut s => s.up = false } }
+    fn shown() -> bool { state.with { mut s => s.up } }
+    fn scale() -> i32 { 120 }
+    fn paint(frame: Frame) fails { Failed } {
+        let _ = frame.ops.len()
+    }
+    fn measure(text: str, size: i32, face: i32) -> i32 {
+        let _ = face
+        text.len().to_i32() * size / 128
+    }
+    fn picture(slot: u32, path: str) -> bool {
+        let _ = slot
+        !path.is_empty()
+    }
+    fn font(pattern: str) -> bool { !pattern.is_empty() }
+    fn grab(on: bool) {
+        let _ = on
+    }
+    fn events(mut out: Vec<Event>) { out.clear() }
+    fn unplug() { state.with { mut s => s.unplugged = true } }
+}
+
+namespace cae.shell
+
+/// A clipboard on which nobody ever copies.
+pub layer Watch.Fake: Watch {
+    fn watch(on: bool) fails { cae.Failed } {
+        let _ = on
+    }
+    fn offered() -> Option<Vec<str>> { .None }
+    fn take(format: str, path: str, limit: u64) fails { cae.Failed } {
+        fail cae.Failed { what: "nothing of $limit bytes in $format for $path" }
+    }
+    fn taken() -> Option<Taken> { .None }
+    fn fd() -> i32 { 0 - 1 }
+    fn due() -> i64 { 0 - 1 }
+}
+
+namespace cae.render
+
+/// No icon is ready.
+pub layer Icons.Nothing: Icons {
+    fn find(name: str, size: i32) -> Option<u64> {
+        let _ = name
+        let _ = size
+        .None
+    }
+}

@@ -1,0 +1,6 @@
+/// The settings file, the themes, and the settings screen.
+Package {
+    name: "caedes_settings"
+    deps: [Dep { name: "caedes_core" }]
+    test_caps: [.Fs, .Env]
+}

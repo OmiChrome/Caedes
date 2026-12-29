@@ -1,0 +1,34 @@
+/// Plasma's side of Caedes as one service, so that the app can be tested without a bus.
+namespace cae.keys
+
+/// Tag of requests to systemd.
+priv const LOGIN: u32 = 400
+priv const SYSTEMD: str = "org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager"
+
+pub layer Plasma: cae.Desktop needs { cae.bus.Raw, cae.tray.Icon } {
+    fn claim(shortcut: str) fails { cae.Failed } { start(shortcut)? }
+    fn change(shortcut: str, take: bool) fails { cae.Failed } { cae.keys.change(shortcut, take)? }
+    fn tray(on: bool) fails { cae.Failed } {
+        if on { cae.tray.start()? } else { cae.tray.Icon.hide() }
+    }
+    /// Turns our systemd user service on or off, as `systemctl --user enable` does.
+    fn at_login(on: bool) fails { cae.Failed } {
+        try {
+            if on {
+                cae.bus.Raw.send(cae.bus.SESSION, "$SYSTEMD EnableUnitFiles asbb", ["1", "caedes.service", "0", "1"], LOGIN, 0)?
+            } else {
+                cae.bus.Raw.send(cae.bus.SESSION, "$SYSTEMD DisableUnitFiles asb", ["1", "caedes.service", "0"], LOGIN, 0)?
+            }
+            cae.bus.Raw.send(cae.bus.SESSION, "$SYSTEMD Reload", [], 0, 0)?
+        } catch { cae.Failed { what } => fail login_failed(what) }
+    }
+}
+
+/// Why systemd did not turn the service on or off, if this message says so.
+pub fn refused(mut m: cae.bus.Message) -> Option<cae.Failed> {
+    if m.kind == .Error && m.token == LOGIN { .Some(login_failed(cae.bus.reason(mut m))) } else { .None }
+}
+
+priv fn login_failed(why: str) -> cae.Failed {
+    cae.Failed { what: "Starting at login can't be changed: $why" }
+}

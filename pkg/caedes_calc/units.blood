@@ -1,0 +1,99 @@
+/// The units, after src/numen/units.cpp of libnumen, Copyright (c) 2026 Aurélien Brabant, BSD 3-Clause (NOTICE).
+namespace cae.calc
+
+@derive(Copy, Eq)
+enum Of { Length, Area, Volume, Mass, Time, Heat, Speed, Data, Rate, Energy, Power, Pressure, Angle }
+
+struct Unit {
+    /// What people type; an `s` may follow names of three letters or more.
+    names: str
+    symbol: str
+    many: str
+    kind: Of
+    /// How many of the first unit of its kind.
+    factor: f64
+    /// Added before the factor counts: 0 °C is 273.15 K.
+    zero: f64 = 0.0
+}
+
+const UNITS: [Unit; 79] = [
+    Unit { names: "m,metre,meter", symbol: "m", many: "metres", kind: .Length, factor: 1.0 }
+    Unit { names: "mm,millimetre,millimeter", symbol: "mm", many: "millimetres", kind: .Length, factor: 0.001 }
+    Unit { names: "cm,centimetre,centimeter", symbol: "cm", many: "centimetres", kind: .Length, factor: 0.01 }
+    Unit { names: "km,kilometre,kilometer", symbol: "km", many: "kilometres", kind: .Length, factor: 1000.0 }
+    Unit { names: "in,inch,inches,\"", symbol: "in", many: "inches", kind: .Length, factor: 0.0254 }
+    Unit { names: "ft,foot,feet,'", symbol: "ft", many: "feet", kind: .Length, factor: 0.3048 }
+    Unit { names: "yd,yard", symbol: "yd", many: "yards", kind: .Length, factor: 0.9144 }
+    Unit { names: "mi,mile", symbol: "mi", many: "miles", kind: .Length, factor: 1609.344 }
+    Unit { names: "nmi,nautical mile", symbol: "nmi", many: "nautical miles", kind: .Length, factor: 1852.0 }
+    Unit { names: "m²,m2,m^2,sqm,sq m,square metre,square meter", symbol: "m²", many: "square metres", kind: .Area, factor: 1.0 }
+    Unit { names: "km²,km2,km^2,sq km,square kilometre,square kilometer", symbol: "km²", many: "square kilometres", kind: .Area, factor: 1e6 }
+    Unit { names: "ft²,ft2,ft^2,sqft,sq ft,square foot,square feet", symbol: "ft²", many: "square feet", kind: .Area, factor: 0.09290304 }
+    Unit { names: "mi²,mi2,mi^2,sq mi,square mile", symbol: "mi²", many: "square miles", kind: .Area, factor: 2589988.110336 }
+    Unit { names: "ha,hectare", symbol: "ha", many: "hectares", kind: .Area, factor: 1e4 }
+    Unit { names: "ac,acre", symbol: "ac", many: "acres", kind: .Area, factor: 4046.8564224 }
+    Unit { names: "l,litre,liter", symbol: "L", many: "litres", kind: .Volume, factor: 1.0 }
+    Unit { names: "ml,millilitre,milliliter,cc,cm3,cm³", symbol: "mL", many: "millilitres", kind: .Volume, factor: 0.001 }
+    Unit { names: "m³,m3,m^3,cubic metre,cubic meter", symbol: "m³", many: "cubic metres", kind: .Volume, factor: 1000.0 }
+    Unit { names: "gal,gallon", symbol: "gal", many: "gallons", kind: .Volume, factor: 3.785411784 }
+    Unit { names: "uk gal,uk gallon,imperial gallon", symbol: "UK gal", many: "imperial gallons", kind: .Volume, factor: 4.54609 }
+    Unit { names: "qt,quart", symbol: "qt", many: "quarts", kind: .Volume, factor: 0.946352946 }
+    Unit { names: "pt,pint", symbol: "pt", many: "pints", kind: .Volume, factor: 0.473176473 }
+    Unit { names: "cup", symbol: "cup", many: "cups", kind: .Volume, factor: 0.2365882365 }
+    Unit { names: "tbsp,tablespoon", symbol: "tbsp", many: "tablespoons", kind: .Volume, factor: 0.01478676478125 }
+    Unit { names: "tsp,teaspoon", symbol: "tsp", many: "teaspoons", kind: .Volume, factor: 0.00492892159375 }
+    Unit { names: "fl oz,floz,fluid ounce", symbol: "fl oz", many: "fluid ounces", kind: .Volume, factor: 0.0295735295625 }
+    Unit { names: "g,gram,gramme", symbol: "g", many: "grams", kind: .Mass, factor: 1.0 }
+    Unit { names: "mg,milligram", symbol: "mg", many: "milligrams", kind: .Mass, factor: 0.001 }
+    Unit { names: "kg,kilo,kilogram", symbol: "kg", many: "kilograms", kind: .Mass, factor: 1000.0 }
+    Unit { names: "t,ton,tonne", symbol: "t", many: "tonnes", kind: .Mass, factor: 1e6 }
+    Unit { names: "lb,lbs,pound", symbol: "lb", many: "pounds", kind: .Mass, factor: 453.59237 }
+    Unit { names: "oz,ounce", symbol: "oz", many: "ounces", kind: .Mass, factor: 28.349523125 }
+    Unit { names: "st,stone", symbol: "st", many: "stone", kind: .Mass, factor: 6350.29318 }
+    Unit { names: "s,sec,second", symbol: "s", many: "seconds", kind: .Time, factor: 1.0 }
+    Unit { names: "ms,millisecond", symbol: "ms", many: "milliseconds", kind: .Time, factor: 0.001 }
+    Unit { names: "min,minute", symbol: "min", many: "minutes", kind: .Time, factor: 60.0 }
+    Unit { names: "h,hr,hrs,hour", symbol: "h", many: "hours", kind: .Time, factor: 3600.0 }
+    Unit { names: "d,day", symbol: "d", many: "days", kind: .Time, factor: 86400.0 }
+    Unit { names: "wk,week", symbol: "wk", many: "weeks", kind: .Time, factor: 604800.0 }
+    Unit { names: "mo,month", symbol: "mo", many: "months", kind: .Time, factor: 2629746.0 }
+    Unit { names: "yr,year", symbol: "yr", many: "years", kind: .Time, factor: 31556952.0 }
+    Unit { names: "k,kelvin", symbol: "K", many: "kelvins", kind: .Heat, factor: 1.0 }
+    Unit { names: "c,°c,celsius", symbol: "°C", many: "degrees Celsius", kind: .Heat, factor: 1.0, zero: 273.15 }
+    Unit { names: "f,°f,fahrenheit", symbol: "°F", many: "degrees Fahrenheit", kind: .Heat, factor: 5.0 / 9.0, zero: 459.67 }
+    Unit { names: "m/s,mps", symbol: "m/s", many: "metres per second", kind: .Speed, factor: 1.0 }
+    Unit { names: "km/h,kmh,kph", symbol: "km/h", many: "kilometres per hour", kind: .Speed, factor: 1.0 / 3.6 }
+    Unit { names: "mph,mi/h", symbol: "mph", many: "miles per hour", kind: .Speed, factor: 0.44704 }
+    Unit { names: "kn,kt,knot", symbol: "kn", many: "knots", kind: .Speed, factor: 1852.0 / 3600.0 }
+    Unit { names: "B,byte", symbol: "B", many: "bytes", kind: .Data, factor: 1.0 }
+    Unit { names: "bit", symbol: "bit", many: "bits", kind: .Data, factor: 0.125 }
+    Unit { names: "kB,kb,KB,kilobyte", symbol: "kB", many: "kilobytes", kind: .Data, factor: 1e3 }
+    Unit { names: "MB,mb,megabyte", symbol: "MB", many: "megabytes", kind: .Data, factor: 1e6 }
+    Unit { names: "GB,gb,gigabyte", symbol: "GB", many: "gigabytes", kind: .Data, factor: 1e9 }
+    Unit { names: "TB,tb,terabyte", symbol: "TB", many: "terabytes", kind: .Data, factor: 1e12 }
+    Unit { names: "KiB,kibibyte", symbol: "KiB", many: "kibibytes", kind: .Data, factor: 1024.0 }
+    Unit { names: "MiB,mebibyte", symbol: "MiB", many: "mebibytes", kind: .Data, factor: 1048576.0 }
+    Unit { names: "GiB,gibibyte", symbol: "GiB", many: "gibibytes", kind: .Data, factor: 1073741824.0 }
+    Unit { names: "TiB,tebibyte", symbol: "TiB", many: "tebibytes", kind: .Data, factor: 1099511627776.0 }
+    Unit { names: "Mb,Mbit,megabit", symbol: "Mbit", many: "megabits", kind: .Data, factor: 125000.0 }
+    Unit { names: "Gb,Gbit,gigabit", symbol: "Gbit", many: "gigabits", kind: .Data, factor: 1.25e8 }
+    Unit { names: "MB/s,MBps", symbol: "MB/s", many: "megabytes per second", kind: .Rate, factor: 1e6 }
+    Unit { names: "Mb/s,Mbps,mbps,Mbit/s", symbol: "Mbit/s", many: "megabits per second", kind: .Rate, factor: 125000.0 }
+    Unit { names: "Gb/s,Gbps,gbps,Gbit/s", symbol: "Gbit/s", many: "gigabits per second", kind: .Rate, factor: 1.25e8 }
+    Unit { names: "J,joule", symbol: "J", many: "joules", kind: .Energy, factor: 1.0 }
+    Unit { names: "kJ,kilojoule", symbol: "kJ", many: "kilojoules", kind: .Energy, factor: 1e3 }
+    Unit { names: "cal,calorie", symbol: "cal", many: "calories", kind: .Energy, factor: 4.184 }
+    Unit { names: "kcal,kilocalorie", symbol: "kcal", many: "kilocalories", kind: .Energy, factor: 4184.0 }
+    Unit { names: "Wh,watt-hour", symbol: "Wh", many: "watt-hours", kind: .Energy, factor: 3600.0 }
+    Unit { names: "kWh,kilowatt-hour", symbol: "kWh", many: "kilowatt-hours", kind: .Energy, factor: 3.6e6 }
+    Unit { names: "W,watt", symbol: "W", many: "watts", kind: .Power, factor: 1.0 }
+    Unit { names: "kW,kilowatt", symbol: "kW", many: "kilowatts", kind: .Power, factor: 1e3 }
+    Unit { names: "hp,horsepower", symbol: "hp", many: "horsepower", kind: .Power, factor: 745.69987158227 }
+    Unit { names: "Pa,pascal", symbol: "Pa", many: "pascals", kind: .Pressure, factor: 1.0 }
+    Unit { names: "kPa,kilopascal", symbol: "kPa", many: "kilopascals", kind: .Pressure, factor: 1e3 }
+    Unit { names: "bar", symbol: "bar", many: "bars", kind: .Pressure, factor: 1e5 }
+    Unit { names: "psi", symbol: "psi", many: "pounds per square inch", kind: .Pressure, factor: 6894.757293168 }
+    Unit { names: "atm,atmosphere", symbol: "atm", many: "atmospheres", kind: .Pressure, factor: 101325.0 }
+    Unit { names: "rad,radian", symbol: "rad", many: "radians", kind: .Angle, factor: 1.0 }
+    Unit { names: "deg,°,degree", symbol: "°", many: "degrees", kind: .Angle, factor: std.f64.PI / 180.0 }
+]

@@ -1,0 +1,368 @@
+/// What a copy is: which of its formats to read, and what the bytes turned out to be. All pure.
+/// The order of formats follows Vicinae (GPL-3.0, its authors): `src/server/src/services/clipboard/
+/// clipboard-service.cpp` and `src/data-control-server/src/selection.cpp`.
+namespace cae.clip
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Text
+    Image
+    Link
+    Files
+}
+
+/// In the order of the chips after `All`. In the log a kind is its place here, from 1 on.
+priv const KINDS: [Kind; 4] = [.Text, .Image, .Link, .Files]
+
+/// Largest copy that is kept, in bytes.
+pub const MAX_TEXT: u64 = 4 * 1024 * 1024
+pub const MAX_IMAGE: u64 = 32 * 1024 * 1024
+
+/// The limit to give to `cae.shell.Watch.take`.
+pub fn Kind.limit(k: Kind) -> u64 {
+    if k == .Image { MAX_IMAGE } else { MAX_TEXT }
+}
+
+/// Which format to read, from the names alone. Files come before text, text before pictures: a
+/// spreadsheet offers its cells both ways, and the text is what one wants. Nothing else is kept.
+pub fn choose(formats: Vec<str>) -> Option<(Kind, str)> {
+    // An owner that asks for discretion is left alone, whoever passes its formats on.
+    if formats.contains("x-kde-passwordManagerHint") {
+        return .None
+    }
+    for f in ["text/uri-list", "x-special/gnome-copied-files"] {
+        if formats.contains(f) {
+            return .Some((.Files, f.clone()))
+        }
+    }
+    for f in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"] {
+        if formats.contains(f) {
+            return .Some((.Text, f.clone()))
+        }
+    }
+    if picture_format(formats) is .Some(f) {
+        return .Some((.Image, f.clone()))
+    }
+    if formats.contains("text/html") { .Some((.Text, "text/html")) } else { .None }
+}
+
+/// The reference's order. Formats that `sniff` does not know are left out.
+priv fn picture_format(formats: Vec<str>) -> Option<str> {
+    for f in ["image/gif", "image/png", "image/jpeg", "image/jpg", "image/webp", "image/avif", "image/bmp", "image/tiff", "image/svg+xml"] {
+        if formats.contains(f) {
+            return .Some(f.clone())
+        }
+    }
+    .None
+}
+
+/// A picture copied in a browser may offer its address as text. Such a copy is the picture: given the
+/// formats and the text that was read, this names the format to read instead, if there is one.
+pub fn better(formats: Vec<str>, text: [u8]) -> Option<(Kind, str)> {
+    if !is_link(text) {
+        return .None
+    }
+    if picture_format(formats) is .Some(f) { .Some((.Image, f.clone())) } else { .None }
+}
+
+/// Whether this is one web address and nothing else.
+priv fn is_link(text: [u8]) -> bool {
+    let t = std.bytes.trim_ascii(text)
+    if t.len() > 8192 || !(after_scheme(t) is .Some(at) && at < t.len()) {
+        return false
+    }
+    for b in t {
+        if b <= ' ' || b == 127 || b == '"' || b == '<' || b == '>' {
+            return false
+        }
+    }
+    true
+}
+
+/// Where the address goes on after `https://` or a scheme like it.
+priv fn after_scheme(t: [u8]) -> Option<u64> {
+    for s in ["https://", "http://", "ftp://", "mailto:"] {
+        if t.len() >= s.len() && std.bytes.eq_ignore_ascii_case(t, 0, s.len(), s) {
+            return .Some(s.len())
+        }
+    }
+    .None
+}
+
+/// A list of files as `text/uri-list` has it: only `file:` addresses, each ended by CR LF. `.None` if
+/// something else is on it. Also reads the variant whose first line is `copy` or `cut`.
+priv fn file_list(raw: [u8]) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let first = true
+    while at < raw.len() {
+        let end = std.bytes.find_byte2(raw, at, raw.len(), '\n', 0)
+        let line = std.bytes.trim_ascii(raw[at..end])
+        at = end + 1
+        let head = std.mem.replace(mut first, false)
+        if line.is_empty() || line[0] == '#' || (head && (line == b"copy" || line == b"cut")) {
+            continue
+        }
+        if line.len() < 8 || !std.bytes.eq_ignore_ascii_case(line, 0, 5, "file:") {
+            return .None
+        }
+        out.push_bytes(line)
+        out.push_str("\r\n")
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// The paths on a list of files, decoded, one per line. A line break or another control character in a
+/// name becomes a space, so that lines count files.
+priv fn paths(list: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < list.len() {
+        let end = std.bytes.find_byte(list, at, list.len(), '\n')
+        let line = std.bytes.trim_ascii(list[at..end])
+        at = end + 1
+        if line.len() < 6 {
+            continue
+        }
+        let from: u64 = 5
+        if line.len() > 7 && line[5] == '/' && line[6] == '/' {
+            // `file://host/path` or `file:///path`
+            from = std.bytes.find_byte(line, 7, line.len(), '/')
+        }
+        if !out.is_empty() {
+            out.push_byte('\n')
+        }
+        let name = ""
+        std.enc.push_percent_decode_lossy(mut name, std.text.from_utf8_lossy(line[from..line.len()]))
+        for b in std.bytes.of_str(name) {
+            out.push_byte(if b < ' ' || b == 127 { ' ' } else { b })
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Old programs offer `STRING`, which is Latin-1 by its rules. Some put UTF-8 there all the same.
+priv fn latin1_text(raw: [u8]) -> str {
+    if (try std.bytes.to_str(raw)) is .Ok(text) {
+        return text.clone()
+    }
+    let out = ""
+    for b in raw {
+        out.push_scalar(b.to_u32())
+    }
+    out
+}
+
+/// What kind of picture this is, by its first bytes: 0 for none that is known. The number is stored.
+priv fn sniff(b: [u8]) -> u8 {
+    if starts(b, 0, b"\x89PNG\r\n\x1a\n") {
+        1
+    } else if starts(b, 0, b"\xff\xd8\xff") {
+        2
+    } else if starts(b, 0, b"RIFF") && starts(b, 8, b"WEBP") {
+        3
+    } else if starts(b, 0, b"GIF8") {
+        4
+    } else if starts(b, 0, b"BM") {
+        5
+    } else if starts(b, 0, b"II*\x00") || starts(b, 0, b"MM\x00*") {
+        6
+    } else if starts(b, 4, b"ftypavi") {
+        7
+    } else if is_svg(b) {
+        8
+    } else {
+        0
+    }
+}
+
+priv fn is_svg(b: [u8]) -> bool {
+    let t = std.bytes.trim_ascii_start(b)
+    let most = std.num.min(t.len(), 4096)
+    (starts(t, 0, b"<?xml") || starts(t, 0, b"<svg") || starts(t, 0, b"<!")) && std.bytes.find(t, 0, most, b"<svg") < most
+}
+
+priv fn picture_name(format: u8) -> str { picture_names(format).0 }
+
+/// What to call a stored picture, and the format to offer it as.
+priv fn picture_names(format: u8) -> (str, str) {
+    match format {
+        1 => ("PNG", "image/png")
+        2 => ("JPEG", "image/jpeg")
+        3 => ("WebP", "image/webp")
+        4 => ("GIF", "image/gif")
+        5 => ("BMP", "image/bmp")
+        6 => ("TIFF", "image/tiff")
+        7 => ("AVIF", "image/avif")
+        8 => ("SVG", "image/svg+xml")
+        _ => ("Picture", "application/octet-stream")
+    }
+}
+
+priv fn starts(b: [u8], at: u64, what: [u8]) -> bool {
+    b.len() >= at + what.len() && b[at..at + what.len()] == what
+}
+
+priv fn be(b: [u8], at: u64) -> u32 {
+    if at + 2 > b.len() { 0 } else { b[at].to_u32() * 256 + b[at + 1].to_u32() }
+}
+
+priv fn le(b: [u8], at: u64) -> u32 {
+    if at + 2 > b.len() { 0 } else { b[at].to_u32() + b[at + 1].to_u32() * 256 }
+}
+
+/// Width and height from the first bytes, or zeros when they do not say or are above 65,535.
+priv fn picture_size(format: u8, b: [u8]) -> (u32, u32) {
+    let (w, h) = match format {
+        1 => if be(b, 16) == 0 && be(b, 20) == 0 { (be(b, 18), be(b, 22)) } else { (0u32, 0u32) }
+        2 => jpeg_size(b)
+        3 => webp_size(b)
+        4 => (le(b, 6), le(b, 8))
+        5 => if le(b, 20) == 0 && le(b, 24) == 0 { (le(b, 18), le(b, 22)) } else { (0u32, 0u32) }
+        _ => (0u32, 0u32)
+    }
+    if w == 0 || h == 0 { (0, 0) } else { (w, h) }
+}
+
+priv fn jpeg_size(b: [u8]) -> (u32, u32) {
+    let at: u64 = 2
+    while at + 9 <= b.len() && b[at] == 0xff {
+        let m = b[at + 1]
+        if m == 0xff {
+            at += 1
+            continue
+        }
+        // A start-of-frame marker; 0xc4, 0xc8 and 0xcc mean something else.
+        if m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc {
+            return (be(b, at + 7), be(b, at + 5))
+        }
+        at += 2 + std.num.max(be(b, at + 2).to_u64(), 2)
+    }
+    (0, 0)
+}
+
+priv fn webp_size(b: [u8]) -> (u32, u32) {
+    if b.len() < 30 {
+        return (0, 0)
+    }
+    if starts(b, 12, b"VP8 ") {
+        return (le(b, 26) & 0x3fff, le(b, 28) & 0x3fff)
+    }
+    if starts(b, 12, b"VP8L") {
+        let v = std.bytes.load_u32_le(b, 21)
+        return ((v & 0x3fff) + 1, ((v >> 14) & 0x3fff) + 1)
+    }
+    if starts(b, 12, b"VP8X") && b[26] == 0 && b[29] == 0 && le(b, 24) < 65535 && le(b, 27) < 65535 {
+        return (le(b, 24) + 1, le(b, 27) + 1)
+    }
+    (0, 0)
+}
+
+/// The text of a web page or a part of one: no tags, comments, styles or scripts. White space runs
+/// together as it does in a browser, and blocks start new lines.
+priv fn html_text(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() / 2)
+    let gap = false
+    let at: u64 = 0
+    while at < raw.len() {
+        let b = raw[at]
+        if b == '<' {
+            let (end, block) = tag(raw, at)
+            if block {
+                gap = false
+                if !out.is_empty() && !ends_line(out) {
+                    out.push_byte('\n')
+                }
+            }
+            at = end
+            continue
+        }
+        if b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 0 {
+            gap = true
+            at += 1
+            continue
+        }
+        if std.mem.replace(mut gap, false) && !out.is_empty() && !ends_line(out) {
+            out.push_byte(' ')
+        }
+        if b == '&' && entity(raw, at) is .Some((text, next)) {
+            out.push_str(text)
+            at = next
+        } else {
+            out.push_byte(b)
+            at += 1
+        }
+    }
+    std.text.from_utf8_lossy(std.bytes.trim_ascii(out.view_of()))
+}
+
+priv fn ends_line(out: std.bytes.Bytes) -> bool {
+    out.view_of()[out.len() - 1] == '\n'
+}
+
+/// Where the tag at `at` ends, and whether it starts a new line.
+priv fn tag(raw: [u8], at: u64) -> (u64, bool) {
+    let n = raw.len()
+    if starts(raw, at, b"<!--") {
+        let end = std.bytes.find(raw, at, n, b"-->")
+        return (std.num.min(end + 3, n), false)
+    }
+    let from = if at + 1 < n && raw[at + 1] == '/' { at + 2 } else { at + 1 }
+    let to = from
+    while to < n && to - from < 12 && is_name(raw[to]) {
+        to += 1
+    }
+    let name = std.text.ascii_lower_str(std.text.from_utf8_lossy(raw[from..to]))
+    let end = std.num.min(std.bytes.find_byte(raw, at, n, '>') + 1, n)
+    if from == at + 1 && (name == "script" || name == "style" || name == "title") {
+        while end < n && !(starts(raw, end, b"</") && std.bytes.eq_ignore_ascii_case(raw, std.num.min(end + 2, n), std.num.min(end + 2 + name.len(), n), name)) {
+            end = std.bytes.find(raw, end + 1, n, b"</")
+        }
+        return (end, false)
+    }
+    let block = false
+    for b in ["p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "table", "pre", "blockquote", "section", "article", "hr"] {
+        block = block || b == name
+    }
+    (end, block)
+}
+
+priv fn is_name(b: u8) -> bool {
+    b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+}
+
+/// The character that `&name;` or `&#N;` stands for, and where the text goes on.
+priv fn entity(raw: [u8], at: u64) -> Option<(str, u64)> {
+    let most = std.num.min(at + 12, raw.len())
+    let end = std.bytes.find_byte(raw, at, most, ';')
+    if end == most {
+        return .None
+    }
+    let name = std.text.from_utf8_lossy(raw[at + 1..end])
+    let text = match name {
+        "amp" => "&"
+        "lt" => "<"
+        "gt" => ">"
+        "quot" => "\""
+        "apos" => "'"
+        "nbsp" => " "
+        _ => ""
+    }
+    if !text.is_empty() {
+        return .Some((text, end + 1))
+    }
+    let .Some(code) = code_point(std.bytes.of_str(name)) else { return .None }
+    let out = ""
+    out.push_scalar(code)
+    .Some((out, end + 1))
+}
+
+priv fn code_point(name: [u8]) -> Option<u32> {
+    if name.len() < 2 || name[0] != '#' {
+        return .None
+    }
+    let hex = name[1] == 'x' || name[1] == 'X'
+    let digits = std.text.from_utf8_lossy(name[if hex { 2 } else { 1 }..name.len()])
+    let n = std.num.parse_u64_radix(digits, if hex { 16 } else { 10 }) ?? 0
+    if n < 32 || n >= 0xd800 && n < 0xe000 || n > 0x10ffff { .None } else { .Some(n.to_u32()) }
+}

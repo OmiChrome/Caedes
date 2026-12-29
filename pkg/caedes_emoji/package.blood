@@ -1,0 +1,5 @@
+/// The emoji picker: a `cae.Command` that searches one read-only table. Pure Blood, no host access.
+Package {
+    name: "caedes_emoji"
+    deps: [Dep { name: "caedes_core" }, Dep { name: "caedes_search" }]
+}

@@ -1,0 +1,164 @@
+/// D-Bus. `bus.c` holds what arrives; this file pulls and reads it.
+///
+/// Loop: call `next` until it is `.None`, then wait until `fd` is readable.
+namespace cae.bus
+
+/// `bus.c`.
+pub shareable extern service Sd {
+    fn fd() -> i32 = "cae_bus_fd";
+    fn wake(ms: i32) = "cae_bus_wake";
+    fn open(bus: i32) -> i32 = "cae_bus_open";
+    fn close(bus: i32) = "cae_bus_close";
+    fn next() -> i64 = "cae_bus_next";
+    fn take(mut out: [u8]) = "cae_bus_take";
+    fn call(bus: i32, request: [u8], ms: i32) -> i64 = "cae_bus_call";
+    fn send(bus: i32, request: [u8], tag: u32, ms: i32) -> i32 = "cae_bus_send";
+    fn listen(rule: [u8], id: u32) -> i32 = "cae_bus_match";
+}
+
+/// The bus. A `target` is written as `busctl` takes it: destination, path, interface, member and
+/// signature. A body is one word for each value; an array starts with its length, a variant with its type.
+pub service Raw {
+    fn fd() -> i32;
+    /// Sends one `Wake` message after `ms`. Only for reconnecting: nothing else may set a timer while hidden.
+    fn wake(ms: i32);
+    /// Connects, dropping any earlier connection with all that was asked of it.
+    fn open(bus: i32) fails { cae.Failed };
+    fn close(bus: i32);
+    fn next() -> Option<Message>;
+    /// Asks on the session bus, and waits up to `ms` for the answer.
+    fn call(target: str, body: Vec<str>, ms: i32) -> Message fails { cae.Failed };
+    /// Asks without waiting. A `Reply` or `Error` with this tag, unless it is 0, follows within `ms` (0: 5 s).
+    fn send(bus: i32, target: str, body: Vec<str>, tag: u32, ms: i32) fails { cae.Failed };
+    /// Signals on the session bus that fit this match rule carry the token `id`, which is less than 4.
+    fn listen(rule: str, id: u32) fails { cae.Failed };
+}
+
+pub layer Live: Raw needs { Sd } {
+    fn fd() -> i32 { Sd.fd() }
+    fn wake(ms: i32) { Sd.wake(ms) }
+    fn open(bus: i32) fails { cae.Failed } { check(Sd.open(bus).to_i64())? }
+    fn close(bus: i32) { Sd.close(bus) }
+    fn next() -> Option<Message> { taken(Sd.next()) }
+    fn call(target: str, body: Vec<str>, ms: i32) -> Message fails { cae.Failed } {
+        let n = Sd.call(SESSION, request(target, body), ms)
+        check(n)?
+        let .Some(m) = taken(n) else { fail cae.Failed { what: "the answer made no sense" } }
+        if m.kind == .Error {
+            fail cae.Failed { what: reason(mut m) }
+        }
+        m
+    }
+    fn send(bus: i32, target: str, body: Vec<str>, tag: u32, ms: i32) fails { cae.Failed } {
+        check(Sd.send(bus, request(target, body), tag, ms).to_i64())?
+    }
+    fn listen(rule: str, id: u32) fails { cae.Failed } {
+        check(Sd.listen(std.bytes.of_str("$rule\0"), id).to_i64())?
+    }
+}
+
+priv fn check(code: i64) fails { cae.Failed } {
+    if code < 0 {
+        fail cae.Failed { what: "the bus is out of reach (error ${0 - code})" }
+    }
+}
+
+priv fn taken(n: i64) -> Option<Message> needs { Sd } {
+    if n <= 0 {
+        return .None
+    }
+    let raw = std.bytes.Bytes.zeroed(n.to_u64())
+    Sd.take(mut raw.slice_mut(0, n.to_u64()))
+    decode(raw)
+}
+
+pub const SESSION: i32 = 0
+pub const SYSTEM: i32 = 1
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Signal
+    Reply
+    Error
+    /// The bus went away.
+    Gone
+    Wake
+    /// The user picked an entry of the tray's menu.
+    Picked
+}
+
+pub struct Message {
+    pub kind: Kind
+    pub bus: i32
+    /// The id given to `listen`, the tag given to `send`, or the entry that was picked.
+    pub token: u32
+    /// The name of a signal or an error.
+    pub member: str
+    /// The types in the body. An error always has one text.
+    pub sig: str
+    priv body: Vec<str>
+    priv at: u64 = 0
+}
+
+/// The next value of the body as text. An array starts with its length, a variant with its signature.
+pub fn Message.str(mut m: Message) -> str fails { std.Malformed } {
+    if m.at >= m.body.len() {
+        fail std.Malformed { at: m.at }
+    }
+    m.at += 1
+    m.body[m.at - 1].clone()
+}
+
+pub fn Message.num(mut m: Message) -> i64 fails { std.Malformed } {
+    let word = m.str()?
+    std.num.parse_i64(word) catch { _ => fail std.Malformed { at: m.at } }
+}
+
+priv fn decode(raw: [u8]) -> Option<Message> {
+    let words = std.text.from_utf8_lossy(raw).split("\0")
+    if words.len() < 6 {
+        return .None
+    }
+    let kind: Kind = match words[0] {
+        "1" => .Signal
+        "2" => .Reply
+        "3" => .Error
+        "4" => .Gone
+        "5" => .Wake
+        "6" => .Picked
+        _ => { return .None }
+    }
+    .Some(Message {
+        kind
+        bus: if words[1] == "1" { SYSTEM } else { SESSION }
+        token: (std.num.parse_u64(words[2]) ?? 0).to_u32()
+        member: words[3].clone()
+        sig: words[4].clone()
+        // The last word ends with a zero byte too.
+        body: words.slice(5, words.len() - 1)
+    })
+}
+
+priv fn request(target: str, body: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let head = target.split(" ")
+    if head.len() == 4 {
+        head.push("")
+    }
+    for w in head {
+        out.push_str("$w\0")
+    }
+    for w in body {
+        out.push_str("$w\0")
+    }
+    out
+}
+
+/// Why an `Error` came. Another program's text, so it is cut to what a footer can show.
+pub fn reason(mut m: Message) -> str {
+    let why = m.str() ?? ""
+    if why.is_empty() {
+        why = m.member.clone()
+    }
+    why[0..why.floor_char_boundary(200)].clone()
+}

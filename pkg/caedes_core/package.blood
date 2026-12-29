@@ -1,0 +1,6 @@
+/// The contracts every Caedes package shares: data, effects, the draw list and OS services.
+/// Only the main agent edits this package. It is pure Blood: no C, no host access.
+Package {
+    name: "caedes_core"
+    test_caps: [.Fs, .Env]
+}

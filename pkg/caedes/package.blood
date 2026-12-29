@@ -1,0 +1,21 @@
+/// The `caedes` program: the panel's behaviour, the event loop, and the command line.
+Package {
+    name: "caedes"
+    entry: "cae.app.main"
+    ffi: Ffi { symbols: [] }
+    deps: [
+        Dep { name: "caedes_core" }
+        Dep { name: "caedes_search" }
+        Dep { name: "caedes_apps", allow_ffi: true }
+        Dep { name: "caedes_calc" }
+        Dep { name: "caedes_emoji" }
+        Dep { name: "caedes_snippets" }
+        Dep { name: "caedes_clip", allow_ffi: true }
+        Dep { name: "caedes_files", allow_ffi: true }
+        Dep { name: "caedes_desktop", allow_ffi: true }
+        Dep { name: "caedes_settings" }
+        Dep { name: "caedes_render", allow_ffi: true }
+        Dep { name: "caedes_shell", allow_ffi: true }
+    ]
+    test_deps: [Dep { name: "caedes_fake", allow_ffi: true }]
+}

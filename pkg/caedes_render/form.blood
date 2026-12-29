@@ -1,0 +1,170 @@
+/// Settings and editors.
+namespace cae.render
+
+/// Empty space above the first row.
+priv const FORM_TOP: i32 = 14
+
+/// Themes need a taller row.
+priv fn form_row_height(r: cae.Row) -> i32 {
+    if r.control is .Swatches { .. } { 128 } else { 53 }
+}
+
+priv fn draw_form(mut p: Pen, v: cae.View, f: cae.Form, ui: Ui) needs { cae.Shell, Icons } {
+    let side = p.m.sidebar
+    let r = p.m.radius
+    fill(mut p, 0, 0, side, p.m.height, r, p.c.footer)
+    fill(mut p, side - r, 0, r, p.m.height, 0, p.c.footer)
+    fill(mut p, side - 1, 0, 0, p.m.height, 0, p.c.separator)
+    text(mut p, f.heading, p.m.pad, 27, side - 30, Style { size: 16, face: BOLD, color: p.c.text })
+    for i in 0..f.tabs.len() {
+        let y = 50 + i.to_i32() * 40
+        let color = cae.blend(p.c.text, p.c.muted, 600)
+        if i == f.tab {
+            select(mut p, 10, y, side - 20, 38)
+            color = p.c.on_selection
+        }
+        icon(mut p, f.tabs[i].icon, 29, y + 19, 17, color)
+        text(mut p, f.tabs[i].title, 48, y + 19, side - 64, Style { size: p.m.text_title, color })
+        hit(mut p, 0, y - 1, side - 1, 40, .Tab { at: i })
+    }
+    if f.about is .Some(a) {
+        about(mut p, a, ui)
+        return
+    }
+    let x = side + 24
+    let right = p.m.width - 26
+    clip(mut p, side, 1, p.m.width - side, p.m.height - 2)
+    for s in spots(p.m, v) {
+        let y = s.y - ui.scroll
+        if y + s.h > 0 && y < p.m.height {
+            form_row(mut p, f.rows[s.at], s, x, y, right, s.at == ui.at, !f.editing.is_empty() && f.editing == f.rows[s.at].id)
+        }
+    }
+    unclip(mut p)
+    text(mut p, ui.said, x, p.m.height - 18, right - x, Style { size: p.m.text_small, color: p.c.mark })
+}
+
+priv fn form_row(
+    mut p: Pen, r: cae.Row, s: Spot, x: i32, y: i32, right: i32, on: bool, editing: bool,
+) needs { cae.Shell } {
+    let title = Style { size: p.m.text_title, color: p.c.text }
+    if r.control is .Swatches { at, items } {
+        text(mut p, r.title, x, y + 13, 0, Style { face: MEDIUM, ..title })
+        swatches(mut p, at, items, s.at, x, y + 31, right)
+        return
+    }
+    if on {
+        // A quiet marker for the row the keyboard is on.
+        fill(mut p, x - 12, y + 14, 3, s.h - 28, 1, p.c.accent_edge)
+    }
+    let cy = y + s.h / 2
+    hit(mut p, x - 12, y, right - x + 12, s.h, .Row { at: s.at, part: 0 })
+    let room = control(mut p, r.control, right, cy, editing) - x - 16
+    let lift = if r.hint.is_empty() { 0 } else { 9 }
+    text(mut p, r.title, x, cy - lift, room, title)
+    text(mut p, r.hint, x, cy + lift, room, Style { size: p.m.text_small, color: p.c.muted })
+    fill(mut p, x, y + s.h - 1, right - x, 0, 0, p.c.separator)
+}
+
+/// Draws a control ending at `right`; returns its left edge.
+priv fn control(mut p: Pen, c: cae.Control, right: i32, cy: i32, editing: bool) -> i32 needs { cae.Shell } {
+    let body = Style { size: p.m.text_body, color: p.c.text }
+    match c {
+        .Toggle(yes) => {
+            fill(mut p, right - 40, cy - 12, 40, 24, 12, if yes { p.c.accent } else { p.c.switch_off })
+            fill(mut p, if yes { right - 21 } else { right - 37 }, cy - 9, 18, 18, 9, p.c.knob)
+            right - 40
+        }
+        .Choice { at, options } => {
+            let s = options.get_cloned(at) ?? ""
+            let w = std.num.min(width(p, s, body), 220) + 36
+            let x = boxed(mut p, w, right, cy, p.c.surface, p.c.surface_border)
+            text(mut p, s, x + 11, cy, w - 36, body)
+            glyph_at(mut p, "down", right - 15, cy, 14, p.c.muted)
+            x
+        }
+        .Keys(keys) => {
+            if editing {
+                pill(mut p, "Press the new shortcut", right, cy, Style { color: p.c.mark, ..body })
+            } else if keys.is_empty() {
+                pill(mut p, "Not set", right, cy, Style { color: p.c.muted, ..body })
+            } else {
+                caps(mut p, keys, right, cy)
+            }
+        }
+        .Field(s) => {
+            let w: i32 = 240
+            let x = boxed(mut p, w, right, cy, p.c.surface, if editing { p.c.accent_edge } else { p.c.surface_border })
+            let long = width(p, s, body)
+            // Keep the end in sight.
+            let left = x + 11 - std.num.max(long - (w - 22), 0)
+            clip(mut p, x + 8, cy - 15, w - 16, 30)
+            text(mut p, s, left, cy, 0, body)
+            if editing {
+                fill(mut p, left + long + 1, cy - 9, 0, 18, 0, p.c.accent_edge)
+            }
+            unclip(mut p)
+            x
+        }
+        .Button(s) => pill(mut p, s, right, cy, body)
+        .None | .Swatches { .. } => right
+    }
+}
+
+priv fn boxed(mut p: Pen, w: i32, right: i32, cy: i32, back: u32, edge: u32) -> i32 {
+    fill(mut p, right - w, cy - 16, w, 32, 6, back)
+    stroke(mut p, right - w, cy - 16, w, 32, 6, 1, edge)
+    right - w
+}
+
+priv fn pill(mut p: Pen, s: str, right: i32, cy: i32, st: Style) -> i32 needs { cae.Shell } {
+    let w = width(p, s, st) + 24
+    fill(mut p, right - w, cy - 16, w, 32, 6, p.c.button)
+    right_text(mut p, s, right - 12, cy, st) - 12
+}
+
+/// Four theme cards in a row; the window follows the chosen one.
+priv fn swatches(mut p: Pen, at: u64, items: Vec<cae.Swatch>, row: u64, x: i32, y: i32, right: i32) {
+    let w = (right - x - 30) / 4
+    let first = if at >= 4 { at - 3 } else { 0 }
+    for i in first..std.num.min(first + 4, items.len()) {
+        let sx = x + (i - first).to_i32() * (w + 10)
+        let s: view cae.Swatch = items[i]
+        fill(mut p, sx, y, w, 86, 8, s.background)
+        fill(mut p, sx + 11, y + 13, w - 22, 10, 2, s.selection)
+        fill(mut p, sx + 11, y + 29, w / 2, 5, 2, cae.blend(s.text, s.background, 500) | 0xff000000)
+        text(mut p, s.name, sx + 11, y + 70, w - 20, Style { size: p.m.text_small, color: s.text })
+        stroke(mut p, sx, y, w, 86, 8, if i == at { 2 } else { 1 }, if i == at { p.c.accent_edge } else { p.c.border })
+        hit(mut p, sx, y, w, 86, .Row { at: row, part: i + 1 })
+    }
+}
+
+priv fn about(mut p: Pen, a: cae.About, ui: Ui) needs { cae.Shell } {
+    let cx = (p.m.sidebar + p.m.width) / 2
+    brand(mut p, cx, 127, 76, p.c.background)
+    centred(mut p, a.name, cx, 200, 0, Style { size: 28, face: BOLD, color: p.c.text })
+    centred(mut p, a.tagline, cx, 233, 0, Style { size: p.m.text_title, color: cae.blend(p.c.text, p.c.muted, 600) })
+    let y: i32 = 257
+    let quiet = Style { size: p.m.text_body, color: p.c.muted }
+    for ln in a.lines {
+        centred(mut p, ln, cx, y, 0, quiet)
+        y += 24
+    }
+    let label = Style { size: p.m.text_body, face: MEDIUM, color: p.c.text }
+    let total: i32 = 0 - 8
+    for b in a.buttons {
+        total += width(p, b.title, label) + 36
+    }
+    let x = cx - total / 2
+    for i in 0..a.buttons.len() {
+        let w = width(p, a.buttons[i].title, label) + 28
+        fill(mut p, x, y + 6, w, 36, 8, p.c.button)
+        if i == ui.at {
+            stroke(mut p, x, y + 6, w, 36, 8, 1, p.c.accent_edge)
+        }
+        text(mut p, a.buttons[i].title, x + 14, y + 24, 0, label)
+        hit(mut p, x, y + 6, w, 36, .Row { at: i, part: 0 })
+        x += w + 8
+    }
+    centred(mut p, a.credit, cx, y + 73, 0, Style { size: p.m.text_small, ..quiet })
+}

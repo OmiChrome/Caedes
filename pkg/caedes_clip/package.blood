@@ -1,0 +1,15 @@
+/// The clipboard history: what to keep of a copy, the files it is kept in, its screen, and the
+/// short-lived work of preparing a preview picture.
+Package {
+    name: "caedes_clip"
+    deps: [Dep { name: "caedes_core" }, Dep { name: "caedes_render", allow_ffi: true }, Dep { name: "caedes_shell", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["cae_clip_picture"]
+        linux: Link {
+            c_sources: ["picture.c"]
+            libs: ["png"]
+            c_flags: ["-std=gnu17", "-O2", "-Wall", "-Wextra"]
+        }
+    }
+    test_caps: [.Fs]
+}

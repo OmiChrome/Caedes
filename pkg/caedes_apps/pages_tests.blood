@@ -1,0 +1,122 @@
+namespace cae.apps
+
+// ---- made-up plugins ----
+
+/// A short CBOR text.
+priv fn say(mut b: std.bytes.Bytes, s: str) {
+    if s.len() < 24 {
+        b.push_byte(0x60 + s.len().to_u8())
+    } else {
+        b.push_byte(0x79)
+        b.push_u16_be(s.len().to_u16())
+    }
+    b.push_str(s)
+}
+
+priv struct Fake {
+    title: str = "Display"
+    /// Outside `KPlugin`; keys that start with `list:` hold one text in an array.
+    outer: Vec<(str, str)> = in_menu()
+    inner: Vec<(str, str)> = []
+}
+
+priv fn in_menu() -> Vec<(str, str)> {
+    [("X-KDE-System-Settings-Parent-Category", "hardware")]
+}
+
+priv fn pairs(mut b: std.bytes.Bytes, all: Vec<(str, str)>) {
+    for (k, v) in all {
+        if k.starts_with("list:") {
+            say(mut b, k["list:".len()..k.len()])
+            // As Qt writes it, without a length.
+            b.push_byte(0x9f)
+            for part in v.split(";") {
+                say(mut b, part)
+            }
+            b.push_byte(0xff)
+        } else {
+            say(mut b, k)
+            say(mut b, v)
+        }
+    }
+}
+
+priv fn metadata(f: Fake) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    // Other keys of Qt's: a text, a number, a boolean, a float and a nested list.
+    b.push_byte(0xbf)
+    b.push_byte(2)
+    say(mut b, "org.kde.KPluginFactory")
+    b.push_byte(0)
+    b.push_bytes([0x1a, 0, 6, 12, 1])
+    b.push_byte(1)
+    b.push_bytes([0x83, 0xf5, 0xfb, 1, 2, 3, 4, 5, 6, 7, 8, 0x82, 0x20, 0xc1, 0x05])
+    b.push_byte(4)
+    b.push_byte(0xbf)
+    say(mut b, "KPlugin")
+    b.push_byte(0xa0 + 3 + f.inner.len().to_u8())
+    // An author's name is not the page's.
+    say(mut b, "Authors")
+    b.push_bytes([0x81, 0xa1])
+    say(mut b, "Name")
+    say(mut b, "Your name")
+    say(mut b, "Name")
+    say(mut b, f.title)
+    say(mut b, "Icon")
+    say(mut b, "video-display")
+    pairs(mut b, f.inner)
+    pairs(mut b, f.outer)
+    b.push_byte(0xff)
+    b.push_byte(0xff)
+    b
+}
+
+/// The smallest ELF file with Qt's note behind another one.
+priv fn plugin(meta: std.bytes.Bytes) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes([0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    b.push_bytes(std.Vec.filled(16, 0u8))
+    b.push_u64_le(64)
+    b.push_bytes(std.Vec.filled(14, 0u8))
+    b.push_u16_le(56)
+    b.push_u16_le(2)
+    b.push_bytes(std.Vec.filled(6, 0u8))
+    // The first program header is some other one.
+    b.push_bytes(std.Vec.filled(56, 1u8))
+    let size = 20 + 24 + 4 + meta.len()
+    b.push_u32_le(4)
+    b.push_u32_le(0)
+    b.push_u64_le(176)
+    b.push_u64_le(0)
+    b.push_u64_le(0)
+    b.push_u64_le(size)
+    b.push_u64_le(size)
+    b.push_u64_le(4)
+    b.push_u32_le(4)
+    b.push_u32_le(4)
+    b.push_u32_le(1)
+    b.push_bytes(b"GNU\0abcd")
+    b.push_u32_le(12)
+    b.push_u32_le((meta.len() + 4).to_u32())
+    b.push_u32_le(0x74510001)
+    b.push_bytes(b"qt-project!\0")
+    b.push_bytes([1, 6, 12, 1])
+    b.push_bytes(meta)
+    b.into_vec()
+}
+
+priv fn read_bytes(raw: Vec<u8>) -> Option<Meta> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("/p.so", raw)?
+    let buffer = std.bytes.Bytes.new()
+    read_plugin("/p.so", [], mut buffer)
+}
+
+test "a plugin cut anywhere gives nothing" {
+    provide { std.sys.MemFs } {
+        let whole = plugin(metadata(Fake { outer: [("X-KDE-Keywords", "one,two"), ("list:X-KDE-OnlyShowOnQtPlatforms", "wayland")] }))
+        assert read_bytes(whole)? is .Some(m) && m.words.raw == std.bytes.of_str("one,two") && m.shown()
+        for n in 0..whole.len() {
+            assert read_bytes(whole[0..n].to_vec())? is .None
+        }
+    }
+}

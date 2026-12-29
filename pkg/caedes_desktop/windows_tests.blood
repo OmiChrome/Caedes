@@ -1,0 +1,17 @@
+namespace cae.windows
+
+test "titles are outside input" {
+    for (raw, shown) in [
+        ("a\nb\r\n\tc", "a b c")
+        ("\u{7f}x\u{85}\u{1b}[31my", "x [31my")
+        ("\u{202e}gpj.exe\u{202c}", "gpj.exe")
+        ("\u{200b}\u{feff}\u{ad}", "")
+        ("Prüfung 微信 🎉", "Prüfung 微信 🎉")
+        ("\u{61c}\u{180e}\u{2062}\u{2800}\u{e0041}", "")
+        ("\u{200d}\u{200d}", "")
+        ("👩\u{200d}🔧", "👩\u{200d}🔧")
+    ] {
+        assert clean(raw) == shown
+    }
+    assert clean(std.text.repeat("ü", 5000)) == std.text.repeat("ü", 118)
+}

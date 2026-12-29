@@ -1,0 +1,100 @@
+/// The outside world, one service per area. Live layers are in the packages named beside each;
+/// the in-memory fakes of `caedes_fake` serve tests.
+namespace cae
+
+/// A system request that did not work. `what` is for a log line or the footer: it never holds
+/// clipboard text.
+@derive(Show, Eq)
+pub struct Failed {
+    pub what: str
+}
+
+/// Something that happened while the panel was up, or that asked for it.
+@derive(Eq)
+pub enum Event {
+    /// `key` is a key cap name (`A`, `7`, `Enter`, `Up`); `text` is what it types, or empty.
+    /// `held`: not pressed again, only still down.
+    Key { key: str, text: str, mods: Mods, held: bool }
+    /// Pointer moved, in real pixels.
+    Move { x: i32, y: i32 }
+    Click { x: i32, y: i32 }
+    /// Wheel or touchpad, in real pixels, positive down.
+    Scroll { dy: i32 }
+    /// The panel must be drawn again: first show, new scale, or the old buffer was lost.
+    Paint
+    /// The user clicked elsewhere or the focus left.
+    Lost
+    /// The compositor went away; `Shell` reconnects by itself.
+    Gone
+}
+
+/// The panel's window: `cae.shell`.
+pub service Shell {
+    /// Show an empty panel of this size in design units.
+    fn show(width: i32, height: i32, dim: u32) fails { Failed };
+    /// Hide and give back every pixel buffer.
+    fn hide();
+    fn shown() -> bool;
+    /// Real pixels per design unit, in 120ths.
+    fn scale() -> i32;
+    /// Draw and present. Only what differs from the last frame is redrawn.
+    fn paint(frame: Frame) fails { Failed };
+    /// Width of a line in real pixels: `size` in 1/64 px, `face` as in `Op`.
+    fn measure(text: str, size: i32, face: i32) -> i32;
+    /// Use these pixels for icons (`Op.a` 0) or a preview (1). An empty path drops them.
+    fn picture(slot: u32, path: str) -> bool;
+    /// Load these fonts: a Fontconfig pattern such as `Noto Sans`.
+    fn font(pattern: str) -> bool;
+    /// Get every key, also those that are shortcuts of other programs, while the user types a new one.
+    fn grab(on: bool);
+    /// Move what has happened to `out`.
+    fn events(mut out: Vec<Event>);
+}
+
+/// Start programs: `cae.apps`.
+pub service Launcher {
+    fn start(what: Launch) fails { Failed };
+    fn open_uri(uri: str) fails { Failed };
+}
+
+/// Asks the compositor to let the next program take the focus: `cae.shell`.
+pub service Focus {
+    /// Wayland's activation token, or empty.
+    fn token(app: str) -> str;
+}
+
+/// Shut down and friends: `cae.power`.
+pub service Power {
+    fn ask(op: PowerOp) fails { Failed };
+}
+
+/// Pressing the paste keys in the window the user came from: `cae.shell.Paste`.
+pub service Paste {
+    /// Whether this desktop lets us paste at all.
+    fn can() -> bool;
+    /// While the panel is still up. Waits a moment until no modifier key is held.
+    fn ready() fails { Failed };
+    /// Right after hiding. `terminal`: with Shift, as terminals want it for text.
+    fn keys(terminal: bool) fails { Failed };
+}
+
+/// What Plasma does for us: `cae.keys`. Answers come later, as messages from the bus.
+pub service Desktop {
+    /// At start: take the shortcut if it is free. One that Plasma already holds for us wins.
+    fn claim(shortcut: str) fails { Failed };
+    /// Another shortcut, or none if empty. `take`: from its owner, as the user agreed.
+    fn change(shortcut: str, take: bool) fails { Failed };
+    fn tray(on: bool) fails { Failed };
+    fn at_login(on: bool) fails { Failed };
+}
+
+/// The clipboard: `cae.shell.Copy`.
+pub service Clip {
+    fn put_text(text: str) fails { Failed };
+    /// A short text under another format.
+    fn put_as(format: str, text: str) fails { Failed };
+    /// A file's bytes, read only when a program asks for them.
+    fn put_file(format: str, path: str) fails { Failed };
+    /// The first `most` bytes of the plain text that was put here, while it is still on the clipboard.
+    fn own(most: u64) -> str;
+}

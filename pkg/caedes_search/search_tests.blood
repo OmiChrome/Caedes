@@ -1,0 +1,138 @@
+/// Cases marked `ref` are from src/lib/fuzzy/tests/main.cpp by the Vicinae contributors, GPL-3.0.
+namespace cae.search
+
+priv const NOW: u64 = 1800000000
+
+priv fn app(title: str) -> cae.Entry {
+    cae.Entry { id: "app:$title", title: title.clone(), kind: "Application" }
+}
+
+priv fn cmd(title: str) -> cae.Entry {
+    cae.Entry { id: "cmd:$title", title: title.clone(), kind: "Command" }
+}
+
+priv fn titles(s: Vec<cae.Section>) -> Vec<str> {
+    let out: Vec<str> = []
+    for sec in s {
+        for it in sec.items {
+            out.push(it.title.clone())
+        }
+    }
+    out
+}
+
+priv fn heads(s: Vec<cae.Section>) -> Vec<str> {
+    s.map { x => x.title.clone() }
+}
+
+/// Titles found for `query` among applications with these names, best first.
+priv fn rank(names: Vec<str>, query: str) -> Vec<str> {
+    titles(root(names.map { n => app(n) }, [], cae.Config {}, query, NOW))
+}
+
+priv fn finds(name: str, query: str) -> bool {
+    rank([name.clone()], query).len() == 1
+}
+
+test "ref: abbreviations match" {
+    for (name, query) in [
+        ("Obsidian Wayland", "obs wld")
+        ("Search Emojis", "emoji srch")
+        ("Keyboard Settings", "kbd stg")
+        ("System Info Event Log", "evlog sinfo")
+        ("Minecraft", "mcft")
+        ("Start Input Method", "sim")
+        ("Firefox Developer Edition", "fdev")
+        ("Runtime Settings", "time")
+        ("Café Bar", "cafba")
+        ("Thunderbird", "bird")
+    ] {
+        assert finds(name, query)
+    }
+}
+
+test "ref: better matches come first" {
+    assert rank(["profile editor", "File Manager"], "file") == ["File Manager", "profile editor"]
+    // The reference also lists the other two after `pkg`; letters from inside words are only a fallback here.
+    assert rank(["Arch Packages", "Packages", "pkg"], "pkg") == ["pkg"]
+    assert rank(["Arch Packages", "Packages"], "pkg") == ["Packages", "Arch Packages"]
+    assert rank(["Rofi.code-workspace", "Espanso.code-workspace"], "Esp")[0] == "Espanso.code-workspace"
+    assert rank(["bm", "b"], "b") == ["b", "bm"]
+    assert rank(["OpenJDK Java 17 Console", "Konsole"], "konsole")[0] == "Konsole"
+    assert rank(["Configure EOS Update Notifier", "eos-update"], "eos") == ["eos-update", "Configure EOS Update Notifier"]
+    assert rank(["Reload Script Directories", "Sysprog", "Spotify"], "Spo")[0] == "Spotify"
+    // The reference leaves equal scores in input order; we put the shorter title first.
+    assert rank(["Clear Current Clipboard Data", "Clear Clipboard History", "Clipboard History"], "clip")
+        == ["Clipboard History", "Clear Clipboard History", "Clear Current Clipboard Data"]
+}
+
+test "ref: other alphabets are spelled out" {
+    assert spell("телеграм", false) == "telegram"
+    assert spell("ТЕЛЕГРАМ", false) == "telegram"
+    assert spell("Ёж", false) == "ezh"
+    assert spell("ΤΕΡΜΙΝΑΛ", false) == "terminal"
+    assert spell("Ελλάδα", false) == "ellada"
+    assert spell("telegram", false) == ""
+    assert spell("ьъ", false) == ""
+    assert spell("日本語", false) == ""
+    for query in ["те", "тел", "теле", "телег", "телегр", "телегра", "телеграм", "телеgram"] {
+        assert finds("Telegram", query)
+    }
+    assert finds("Discord", "дискорд")
+    assert finds("Konsole", "консоль")
+    assert finds("Terminal", "τερμιναλ")
+    assert finds("Открыть Discord", "открыть дискорд")
+    assert !finds("Telegram", "музыка")
+    assert !finds("Telegram", "ьъ")
+}
+
+test "an alias that is typed out comes first, and its section too" {
+    let c = cae.Config { aliases: [cae.Alias { item: "cmd:Processes", name: "Fire" }, cae.Alias { item: "cmd:Processes", name: "ps" }] }
+    let list: Vec<cae.Entry> = [app("Firefox"), app("Firewall"), cmd("Processes"), cmd("Fire Drill")]
+    let uses: Vec<cae.Use> = [cae.Use { id: "app:Firefox", count: 9000, last: NOW }]
+    let s = root(list, uses, c, " fire ", NOW)
+    assert heads(s) == ["Commands", "Applications"]
+    assert titles(s) == ["Processes", "Fire Drill", "Firefox", "Firewall"]
+    assert s[0].items[0].alias == "Fire"
+    assert s[0].items[1].alias == ""
+    // The second alias of an entry works too.
+    assert titles(root(list, [], c, "PS", NOW))[0] == "Processes"
+    // Part of an alias finds the entry like its title would.
+    assert titles(root(list, [], c, "fir", NOW)).contains("Processes")
+}
+
+test "strange queries and titles are harmless" {
+    let list: Vec<cae.Entry> = [app(""), app(" "), app("\u{1F600}\u{200D}"), app(std.text.repeat("ab ", 30000)), app("\0\u{7f}\n")]
+    for query in ["\u{301}", "\0", "\\", "*?[", std.text.repeat("ab", 5000), std.text.repeat("a ", 200), "😀"] {
+        let _ = root(list, [], cae.Config { aliases: [cae.Alias { item: "", name: "" }] }, query, NOW)
+    }
+    assert finds("\u{1F600} Emoji", "😀")
+}
+
+test "a damaged file of uses gives what can be read" {
+    let good = "2 100 app:a"
+    let text = "\n x\n1\n1 2\n1 2 \n0 5 zero\n-1 5 neg\n4294967296 5 big\n99999999999999999999 5 x\n1 99999999999999999999 y\n$good\r\n7 7 app:a\n3 4 b"
+    assert parse_uses(text) == [cae.Use { id: "app:a", count: 2, last: 100 }, cae.Use { id: "b", count: 3, last: 4 }]
+    let many = ""
+    for i in 0..700 {
+        many.push("1 1 id$i\n")
+    }
+    assert parse_uses(many).len() == 500
+}
+
+test "one typing slip is forgiven from four letters on, below real matches" {
+    for query in ["fierfox", "firefoxx", "firfox", "ifrefox", "firefxo", "fiirefox", "firrefo", "fier", "FIERFOX"] {
+        assert finds("Mozilla Firefox", query)
+    }
+    for query in ["fri", "fxirexfox", "foxfire", "firefoxxx"] {
+        assert !finds("Mozilla Firefox", query)
+    }
+    assert finds("LibreOffice Writer", "ofice")
+    assert finds("Телеграм", "теелграм")
+    assert finds("Café Drinks", "cfae")
+    assert rank(["Mail", "Maial"], "mail") == ["Mail", "Maial"]
+    assert !finds("Main Menu", "mail")
+    assert !finds("Main Menu", "maib")
+    let uses: Vec<cae.Use> = [cae.Use { id: "app:Maial", count: 9999, last: NOW }]
+    assert titles(root([app("Maial"), cae.Entry { subtitle: "mail", ..app("X") }], uses, cae.Config {}, "mail", NOW)) == ["X", "Maial"]
+}

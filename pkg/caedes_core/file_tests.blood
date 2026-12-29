@@ -1,0 +1,66 @@
+/// Changing a file, in a real temporary folder.
+namespace cae.file
+
+priv const MOST: u64 = 1000
+
+priv fn add(path: str, more: str) needs { std.sys.Fs } fails { cae.Failed } {
+    change(path, "test file", MOST, { text => "$text$more" })?
+}
+
+test "a file that can't be used is left alone" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "caedes-file")?
+        let root = dir.path().clone()
+        defer dir.close() ?? ()
+        let at = "$root/f.toml"
+        let odd: Vec<Vec<u8>> = [[255, 254, 0], std.bytes.of_str(std.text.repeat("x", MOST + 1)), std.bytes.of_str(std.text.repeat("x", MOST))]
+        for bytes in odd {
+            std.sys.Fs.write(at, bytes)?
+            assert (try add(at, "y")).is_err() && std.sys.Fs.read(at)? == bytes
+        }
+        for (mode, want) in [(0o444u32, 0o444u32), (0o400u32, 0o400u32), (0o644u32, 0o600u32)] {
+            std.sys.Fs.remove(at)?
+            std.sys.AtomicFile.commit(std.sys.AtomicFile.create(at, mode)?)?
+            assert (try add(at, "y")).is_ok() == (mode != want)
+            assert std.sys.Fs.stat(at)?.mode.to_u32() & 0o777 == want
+        }
+        std.sys.Fs.remove(at)?
+        std.sys.Fs.make_dir_all(at)?
+        assert (try add(at, "y")).is_err()
+    }
+}
+
+/// Another program: each time a new file is about to replace the old one, it changes the old one,
+/// `left` times.
+priv layer Meddler(move at: str, move left: u64): std.sys.Fs needs { std.sys.Fs } {
+    let more: std.sync.Mutex<u64> = std.sync.Mutex.new(left)
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes)?
+        let n = more.with { mut m =>
+            let was = m
+            if m > 0 {
+                m -= 1
+            }
+            was
+        }
+        if n > 0 {
+            std.sys.Fs.write(at, std.bytes.of_str("theirs $n"))?
+        }
+    }
+    ..
+}
+
+test "a change made meanwhile is kept, or nothing is written" {
+    for (times, there) in [(1u64, "theirs 1 mine"), (2u64, "theirs 1 mine"), (3u64, "theirs 1")] {
+        provide { std.sys.SystemFs } {
+            let dir = std.r#test.TempDir.new_in("/tmp", "caedes-file")?
+            let root = dir.path().clone()
+            defer dir.close() ?? ()
+            provide { Meddler("$root/f", times) } {
+                let _ = try add("$root/f", " mine")
+            }
+            assert std.sys.Fs.read_text("$root/f")? == there
+            assert std.sys.Fs.list(root)?.len() == 1
+        }
+    }
+}

@@ -1,0 +1,212 @@
+/// Open windows, as KWin tells them. What can be done with one follows
+/// src/server/src/services/window-manager/kde by the Vicinae contributors, GPL-3.0; how is our own.
+namespace cae.windows
+
+/// One open window. Every text is outside input, cleaned.
+@derive(Eq, Show)
+pub struct Window {
+    pub uuid: str
+    pub title: str
+    /// Its program: the desktop file's name without the ending, or the window's class.
+    pub app: str
+    /// The id of its virtual desktop, several with spaces between them, or empty for all desktops.
+    pub desktop: str = ""
+    /// It has the keyboard. After our panel opened, no window has it.
+    pub active: bool = false
+    pub minimised: bool = false
+}
+
+/// What `act` does.
+pub const FOCUS: i32 = 1
+pub const CLOSE: i32 = 2
+pub const SEND: i32 = 3
+
+/// The compositor. Each call answers within 200 ms or fails, and leaves nothing behind.
+pub service Raw {
+    /// The open windows, front one first and at most `cae.MAX_ITEMS`, without Caedes itself and what the
+    /// taskbar leaves out.
+    fn list() -> Vec<Window> fails { cae.Failed };
+    /// `FOCUS`: brings a window to the front, also from another desktop or when it is minimised.
+    /// `CLOSE`: asks it to close; its program may still ask the user something first.
+    /// `SEND`: moves it to the virtual desktop `space`, away from any other.
+    fn act(uuid: str, what: i32, space: str) fails { cae.Failed };
+}
+
+/// `windows.c`.
+pub shareable extern service Wl {
+    fn list() -> i64 = "cae_win_list";
+    fn take(mut out: [u8]) = "cae_win_take";
+    fn act(uuid: [u8], what: i32, space: [u8]) -> i32 = "cae_win_act";
+}
+
+/// KWin, over a connection that lives for one call.
+pub layer Live: Raw needs { Wl } {
+    fn list() -> Vec<Window> fails { cae.Failed } {
+        let n = Wl.list()
+        if n < 0 {
+            fail cae.Failed { what: reason((0 - n).to_i32()) }
+        }
+        let raw = std.bytes.Bytes.zeroed(n.to_u64())
+        Wl.take(mut raw.slice_mut(0, n.to_u64()))
+        read_windows(raw)
+    }
+    fn act(uuid: str, what: i32, space: str) fails { cae.Failed } {
+        let code = Wl.act(std.bytes.of_str("$uuid\0"), what, std.bytes.of_str("$space\0"))
+        if code != 0 {
+            fail cae.Failed { what: reason(code) }
+        }
+    }
+}
+
+priv fn reason(code: i32) -> str {
+    match code {
+        1 => "The desktop can't be reached"
+        2 => "The desktop does not let Caedes see windows"
+        3 => "The desktop does not answer"
+        4 => "The desktop ended the connection"
+        5 => "Out of memory"
+        6 => "This window is no longer there"
+        7 => "This desktop is no longer there"
+        _ => "The desktop answered with error $code"
+    }
+}
+
+priv const STATE_ACTIVE: u64 = 0x1
+priv const STATE_MINIMISED: u64 = 0x2
+priv const STATE_ALL_DESKTOPS: u64 = 0x40
+priv const STATE_SKIP_TASKBAR: u64 = 0x1000
+
+/// Reads what `cae_win_take` wrote: six words for each window.
+priv fn read_windows(raw: [u8]) -> Vec<Window> {
+    let words = std.text.from_utf8_lossy(raw).split("\0")
+    let found: Vec<(u64, Window)> = []
+    for i in 0..words.len() / 6 {
+        let w = words.slice(i * 6, i * 6 + 6)
+        let state = std.num.parse_u64(w[3]) ?? 0
+        // Its place from the bottom up.
+        let place = std.num.parse_u64(w[4]) ?? 0
+        if state & STATE_SKIP_TASKBAR != 0 || !is_id(w[0]) {
+            continue
+        }
+        found.push((place, Window {
+            uuid: w[0].clone()
+            title: clean(w[2])
+            app: clean(w[1])
+            desktop: if state & STATE_ALL_DESKTOPS != 0 { "" } else { w[5].clone() }
+            active: state & STATE_ACTIVE != 0
+            minimised: state & STATE_MINIMISED != 0
+        }))
+    }
+    found.sort_by { (a: (u64, Window), b: (u64, Window)) -> Ordering => b.0.cmp(a.0) }
+    found.truncate(cae.MAX_ITEMS)
+    [w.clone() for (_, w) in found]
+}
+
+/// Longest text kept from a window, in bytes: more than a row can show.
+priv const MAX_TEXT: u64 = 240
+
+/// Outside text as one plain line: no control characters, none that turn the writing direction for the
+/// rest of the row, and no invisible ones that would make a row look empty.
+priv fn clean(s: str) -> str {
+    let out = ""
+    let gap = false
+    let seen = false
+    for c in s.chars() {
+        if out.len() + 5 > MAX_TEXT {
+            break
+        }
+        if hidden(c) {
+            continue
+        }
+        if c <= 32 || c >= 127 && c <= 160 || c == 0x2028 || c == 0x2029 {
+            gap = !out.is_empty()
+            continue
+        }
+        if gap {
+            out.push(" ")
+            gap = false
+        }
+        out.push_scalar(c)
+        // A joiner has its use between letters, but alone it shows nothing.
+        seen = seen || c != 0x200c && c != 0x200d && !(c >= 0xfe00 && c <= 0xfe0f)
+    }
+    if seen { out } else { "" }
+}
+
+priv fn hidden(c: u32) -> bool {
+    c == 0xad || c == 0x61c || c == 0x115f || c == 0x1160 || c == 0x180e || c == 0x200b || c == 0x200e || c == 0x200f
+        || c >= 0x202a && c <= 0x202e || c >= 0x2060 && c <= 0x206f || c == 0x2800 || c == 0x3164 || c == 0xfeff
+        || c == 0xffa0 || c >= 0xe0000 && c <= 0xe007f
+}
+
+/// An id that can be sent back as it is, and be told apart from the spaces between several.
+priv fn is_id(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b <= 32 || b >= 127 {
+            return false
+        }
+    }
+    !s.is_empty()
+}
+
+/// Finds the application a window belongs to: by its desktop file, else by the last part of the name, as
+/// `firefox` for `org.mozilla.firefox`. Letter case does not count.
+/// `ids` holds the lower-case `plain_id` of each application.
+priv fn app_of(class: str, ids: Vec<str>) -> Option<u64> {
+    // System Settings names a second desktop file, which is hidden in Plasma.
+    let want = if class == "kdesystemsettings" { "systemsettings" } else { class.lower() }
+    if want.is_empty() {
+        return .None
+    }
+    let short = last_part(want)
+    let near: Option<u64> = .None
+    for i in 0..ids.len() {
+        // What is no application has no id.
+        if ids[i].is_empty() {
+            continue
+        }
+        if ids[i] == want {
+            return .Some(i)
+        }
+        if near is .None && (last_part(ids[i]) == want || ids[i] == short) {
+            near = .Some(i)
+        }
+    }
+    near
+}
+
+/// `org.kde.dolphin` of `app:org.kde.dolphin.desktop`, or empty for what is no application.
+priv fn plain_id(id: str) -> str {
+    let rest = std.text.strip_prefix(id, "app:") ?? return ""
+    std.text.strip_suffix(rest, ".desktop") ?? rest
+}
+
+priv fn last_part(s: str) -> str {
+    if std.bytes.rfind_byte(s, '.') is .Some(at) { s[at + 1..s.len()].clone() } else { s.clone() }
+}
+
+/// `win:UUID`, for root search. An unknown application gets its class as name and a line icon.
+pub fn entries(all: Vec<Window>, apps: Vec<cae.Entry>) -> Vec<cae.Entry> {
+    let out: Vec<cae.Entry> = Vec.with_capacity(all.len())
+    let ids: Vec<str> = [plain_id(a.id).lower() for a in apps]
+    for w in all {
+        let name = w.app.clone()
+        let icon: cae.Icon = .Line("windows")
+        if app_of(w.app, ids) is .Some(i) {
+            name = apps[i].title.clone()
+            if !(apps[i].icon is .None) {
+                icon = apps[i].icon.clone()
+            }
+        }
+        let title = if !w.title.is_empty() { w.title.clone() } else if !name.is_empty() { name.clone() } else { "Window without a name" }
+        out.push(cae.Entry {
+            id: "win:${w.uuid}"
+            subtitle: if name == title { "" } else { name.clone() }
+            title
+            icon
+            kind: "Window"
+            keywords: if w.app == name { "" } else { w.app.clone() }
+        })
+    }
+    out
+}

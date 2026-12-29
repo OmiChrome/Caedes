@@ -1,0 +1,28 @@
+name: ci
+on:
+  push:
+  schedule:
+    - cron: "20 3 * * *"  # every day: Blood changes often, so find out early
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # the number of commits is the package release
+      - run: sudo bash tools/setup.sh
+        timeout-minutes: 10
+      - run: tools/ci.sh
+        env:
+          BLOOD_CC: clang
+      - run: tools/appimage.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: caedes-build
+          path: dist/
+          if-no-files-found: ignore

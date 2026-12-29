@@ -1,0 +1,264 @@
+/// The live `cae.Shell`: a layer-shell panel drawn by `cae.render`'s rasteriser.
+namespace cae.shell
+
+/// One input event as `wayland.c` queues it.
+@repr(C) @derive(Copy)
+pub struct RawEvent {
+    pub kind: u32 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub mods: u32 = 0
+    pub sym: u32 = 0
+    pub latin: u32 = 0
+    pub text: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+}
+
+pub shareable extern service Wl {
+    fn show(w: i32, h: i32, dim: u32) -> i32 = "cae_wl_show";
+    fn hide() = "cae_wl_hide";
+    fn shown() -> i32 = "cae_wl_shown";
+    fn scale() -> i32 = "cae_wl_scale";
+    fn begin(mut w: i32, mut h: i32, mut slot: u32, mut fresh: u32) -> u64 = "cae_wl_begin";
+    fn commit(y0: i32, y1: i32, since_ns: u64) = "cae_wl_commit";
+    fn wait(fds: [i32], mut ready: [u8], timeout_ms: i32) -> i32 = "cae_wl_wait";
+    fn grab(on: i32) = "cae_wl_grab";
+    fn next(mut out: RawEvent) -> u32 = "cae_wl_next";
+    fn paste_can() -> i32 = "cae_paste_can";
+    fn paste_ready() -> i32 = "cae_paste_ready";
+    fn paste_keys(shift: i32) -> i32 = "cae_paste_keys";
+    fn token(app: [u8], mut out: [u8]) -> u64 = "cae_wl_token";
+}
+
+/// Small system calls from `loop.c`.
+pub shareable extern service Sys {
+    fn listen(path: [u8]) -> i32 = "cae_ipc_listen";
+    fn take(fd: i32, mut out: [u8]) -> u64 = "cae_ipc_take";
+    fn reply(s: [u8]) = "cae_ipc_reply";
+    fn send(path: [u8], msg: [u8], mut out: [u8]) -> i64 = "cae_ipc_send";
+    fn watch_open() -> i32 = "cae_watch_open";
+    fn watch_add(fd: i32, path: [u8]) -> i32 = "cae_watch_add";
+    fn watch_drop(fd: i32, id: i32) = "cae_watch_drop";
+    fn watch_take(fd: i32, mut out: [u8]) -> u64 = "cae_watch_take";
+    fn idle() = "cae_idle";
+    fn now_ns() -> u64 = "cae_now_ns";
+    fn mono_ns() -> u64 = "cae_mono_ns";
+    /// Seconds since 1970, and seconds east of UTC now.
+    fn epoch() -> u64 = "cae_epoch";
+    fn utc_offset() -> i32 = "cae_utc_offset";
+    /// Run `caedes worker WORDS`, each word followed by a zero byte. The answer is a descriptor that is
+    /// ready when it has ended, or -1.
+    fn worker_start(words: [u8]) -> i32 = "cae_worker_start";
+    fn worker_done(fd: i32) = "cae_worker_done";
+}
+
+/// One hash per 8 rows of real pixels: 512 bands cover any screen up to 4096 px.
+priv const BANDS: u64 = 512
+
+priv struct Drawn {
+    /// What each of the two buffers holds, and which one is on screen (2: neither).
+    priv bands: Vec<Vec<u64>>
+    priv front: u64
+    /// When the request now being answered came in; 0 when latency is not being measured.
+    priv since: u64
+}
+
+/// Nothing drawn before can be used again.
+priv fn Drawn.forget(mut d: Drawn) {
+    d.bands = [[], []]
+    d.front = 2
+}
+
+/// For tests. `begin` marks the moment a request arrived, for latency reports; `front` says which
+/// buffer is on screen, for screenshots.
+pub service Timing {
+    fn begin(ns: u64);
+    fn front() -> u64;
+}
+
+pub layer Live: cae.Shell, cae.Focus, Timing needs { Wl, cae.render.Raster } {
+    let state: std.sync.Mutex<Drawn> = std.sync.Mutex.new(Drawn { bands: [[], []], front: 2, since: 0 })
+
+    fn begin(ns: u64) {
+        state.with { mut s => s.since = ns }
+    }
+    fn front() -> u64 {
+        state.with { mut s => s.front }
+    }
+    fn show(width: i32, height: i32, dim: u32) fails { cae.Failed } {
+        let code = Wl.show(width, height, dim)
+        if code != 0 {
+            fail cae.Failed { what: match code {
+                1 => "no Wayland display"
+                2 => "the desktop has no layer-shell"
+                _ => "the desktop gives the panel no place: is a screen connected?"
+            } }
+        }
+    }
+    fn hide() {
+        Wl.hide()
+        cae.render.Raster.picture(1, "")
+        cae.render.Raster.trim()
+        state.with { mut s => s.forget() }
+    }
+    fn shown() -> bool { Wl.shown() != 0 }
+    fn scale() -> i32 { Wl.scale() }
+    fn paint(frame: cae.Frame) fails { cae.Failed } {
+        let w: i32 = 0
+        let h: i32 = 0
+        let slot: u32 = 0
+        let fresh: u32 = 0
+        let px = Wl.begin(mut w, mut h, mut slot, mut fresh)
+        // Busy: a `Paint` event follows when the compositor gives a buffer back.
+        if px == 0 { return }
+        let at = slot.to_u64()
+        let fits = w == frame.width && h == frame.height
+        let (y0, y1, since) = state.with { mut s =>
+            if fresh != 0 || s.bands[at].is_empty() {
+                s.bands[at] = std.Vec.filled(BANDS, 0u64)
+                if at == 0 {
+                    s.front = 2
+                }
+            }
+            // Laid out for another size: the scale has just changed, and a `Paint` event is waiting.
+            if fits {
+                let _ = cae.render.Raster.draw(px, w, h, frame.ops, frame.text, mut s.bands[at])
+                let (a, b) = if s.front == 2 { (0i32, h) } else { changed(s.bands[s.front], s.bands[at], h) }
+                let t = s.since
+                if b > a {
+                    s.front = at
+                    s.since = 0
+                }
+                (a, b, t)
+            } else {
+                (0i32, 0i32, 0u64)
+            }
+        }
+        if y1 > y0 {
+            Wl.commit(y0, y1, since)
+        }
+    }
+    fn measure(text: str, size: i32, face: i32) -> i32 {
+        cae.render.Raster.measure(text, size, face)
+    }
+    // A frame's hashes know nothing of fonts and picture files, so a new one means drawing it all.
+    fn picture(slot: u32, path: str) -> bool {
+        state.with { mut s => s.forget() }
+        cae.render.Raster.picture(slot, path) != 0
+    }
+    fn font(pattern: str) -> bool {
+        state.with { mut s => s.forget() }
+        cae.render.Raster.font(pattern) != 0
+    }
+    fn grab(on: bool) { Wl.grab(if on { 1 } else { 0 }) }
+    /// A token that lets the program we start take the focus, or empty.
+    fn token(app: str) -> str {
+        let buf: Vec<u8> = std.Vec.filled(256, 0u8)
+        let n = Wl.token(app, mut buf)
+        std.text.from_utf8_slice(buf[0..n]) ?? ""
+    }
+    fn events(mut out: Vec<cae.Event>) {
+        let raw = RawEvent {}
+        while Wl.next(mut raw) != 0 {
+            if translate(raw) is .Some(e) {
+                out.push(e.clone())
+            }
+        }
+    }
+}
+
+/// Pastes through KWin's fake input.
+pub layer Paste: cae.Paste needs { Wl } {
+    fn can() -> bool { Wl.paste_can() != 0 }
+    fn ready() fails { cae.Failed } {
+        match Wl.paste_ready() {
+            0 => {}
+            2 => fail cae.Failed { what: "Copied. Let go of the keys to paste." }
+            _ => fail cae.Failed { what: "Copied. This desktop does not let Caedes paste." }
+        }
+    }
+    fn keys(terminal: bool) fails { cae.Failed } {
+        if Wl.paste_keys(if terminal { 1 } else { 0 }) != 0 {
+            fail cae.Failed { what: "Copied, but the desktop did not let Caedes paste." }
+        }
+    }
+}
+
+/// The rows where two frames differ, as first and end; equal when none do.
+pub fn changed(a: Vec<u64>, b: Vec<u64>, height: i32) -> (i32, i32) {
+    let first: i32 = 0 - 1
+    let end: i32 = 0
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            if first < 0 {
+                first = i.to_i32() * 8
+            }
+            end = i.to_i32() * 8 + 8
+        }
+    }
+    if first < 0 { return (0, 0) }
+    (first, if end > height { height } else { end })
+}
+
+/// Turn a queued event into the app's own terms.
+pub fn translate(r: RawEvent) -> Option<cae.Event> {
+    match r.kind {
+        1 => {
+            let mods = cae.Mods {
+                ctrl: r.mods & 1 != 0
+                alt: r.mods & 2 != 0
+                shift: r.mods & 4 != 0
+                meta: r.mods & 8 != 0
+            }
+            let typed = if mods.ctrl || mods.alt || mods.meta { "" } else { text_of(r.text) }
+            let key = key_name(r.sym, r.latin)
+            if key.is_empty() && typed.is_empty() { return .None }
+            .Some(cae.Event.Key { key, text: typed, mods, held: r.mods & 16 != 0 })
+        }
+        2 => .Some(cae.Event.Move { x: r.x, y: r.y })
+        3 => .Some(cae.Event.Click { x: r.x, y: r.y })
+        4 => .Some(cae.Event.Scroll { dy: r.y })
+        5 => .Some(cae.Event.Paint)
+        6 => .Some(cae.Event.Lost)
+        7 => .Some(cae.Event.Gone)
+        _ => .None
+    }
+}
+
+priv fn text_of(b: [u8; 8]) -> str {
+    let n: u64 = 0
+    while n < 8 && b[n] != 0 {
+        n += 1
+    }
+    std.text.from_utf8_slice(b[0..n]) ?? ""
+}
+
+/// The key cap for an xkb key symbol. `latin` is the Latin letter on the same key, so that
+/// shortcuts work on layouts for other alphabets.
+pub fn key_name(sym: u32, latin: u32) -> str {
+    let special = match sym {
+        0xff0d | 0xff8d => "Enter"
+        0xff1b => "Esc"
+        0xff08 => "Backspace"
+        0xffff => "Delete"
+        0xff09 | 0xfe20 => "Tab"
+        0xff50 => "Home"
+        0xff51 => "Left"
+        0xff52 => "Up"
+        0xff53 => "Right"
+        0xff54 => "Down"
+        0xff55 => "PageUp"
+        0xff56 => "PageDown"
+        0xff57 => "End"
+        0x20 => "Space"
+        _ => ""
+    }
+    if !special.is_empty() { return special }
+    if sym >= 0xffbe && sym <= 0xffc9 {
+        return "F${sym - 0xffbd}"
+    }
+    let c = if sym > 32 && sym < 127 { sym } else { latin }
+    if c <= 32 || c >= 127 { return "" }
+    let up = if c >= 97 && c <= 122 { c - 32 } else { c }
+    let b: Vec<u8> = [up.to_u8()]
+    std.text.from_utf8(b) ?? ""
+}

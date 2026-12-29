@@ -1,0 +1,59 @@
+namespace cae.apps
+
+const SQUARE: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 8 8\"><style>.ColorScheme-Text{color:#232629}</style><path class=\"ColorScheme-Text\" fill=\"currentColor\" d=\"M0 0h8v8H0z\"/></svg>"
+
+priv fn theme_file(folders: Vec<(str, str)>, inherits: str) -> str {
+    let out = "[Icon Theme]\nName=x\nInherits=$inherits\n"
+    for (dir, body) in folders {
+        out.push("[$dir]\n$body\n")
+    }
+    out
+}
+
+/// Folders below a new temp folder, as the variables see them.
+priv fn on_disk(d: str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", d)
+    std.sys.Env.Test.set("XDG_DATA_DIRS", "$d/share")
+    let t = "$d/share/icons/mine"
+    put("$t/index.theme", theme_file([("s", "Size=16\nMinSize=8\nMaxSize=512\nType=Scalable")], ""))?
+    put("$t/s/good.svg", SQUARE)?
+    put("$t/s/last.svg", SQUARE)?
+    put("$t/s/broken.svg", "<svg")?
+    put("$t/s/empty.svg", "")?
+    put("$t/s/text.png", "not a picture")?
+}
+
+test "one bad icon does not lose the others, and symbolic icons take the panel's colour" {
+    provide { std.sys.SystemFs, Draw, std.sys.Env.Test, cae.Shell.Fake, File } {
+        let dir = std.test.TempDir.new_in("/tmp", "caedes-apps")?.keep()
+        on_disk(dir)?
+        let names: Vec<str> = ["good", "broken", "empty", "text", "absent", "last"]
+        let l = "#112233 #000000 mine"
+        assert stale(names, 29, l)
+        assert cae.render.Icons.find("good", 29) is .None
+        request(names, 29, l)?
+        worker()?
+        assert !stale(names, 29, l)
+        assert !stale(["last"], 29, l)
+        assert stale(["new"], 29, l)
+        assert stale(names, 24, l)
+        assert stale(names, 29, "#112234 #000000 mine")
+        let s = std.sys.Fs.stat(icon_file())?
+        assert s.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat(want_file())?.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat(cache_dir())?.mode & 0o777 == 0o700
+        let file = std.sys.Fs.read_regular_bounded(icon_file(), 1000000)?
+        let one: u64 = 29 * 29 * 4
+        for n in ["good", "last"] {
+            let at = cae.render.Icons.find(n, 29) ?? return assert false
+            assert at + one <= file.len()
+            let mid = at + (14 * 29 + 14) * 4
+            assert file.view_range(mid, mid + 4) == [0x33u8, 0x22u8, 0x11u8, 0xffu8]
+        }
+        for n in ["broken", "empty", "text", "absent", "never asked for", "good\t0", ""] {
+            assert cae.render.Icons.find(n, 29) is .None
+        }
+        assert cae.render.Icons.find("good", 24) is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

@@ -1,0 +1,356 @@
+/// How well a word fits a name: the one matcher, for root search, emoji and files. The kinds of match are
+/// those of src/file-indexer/src/file-indexer-query-engine.cpp and src/lib/fuzzy by the Vicinae
+/// contributors, GPL-3.0. Names come without accents and in lower case, but ASCII capitals may stay:
+/// they show where words start, as in `LibreOffice`.
+namespace cae.search
+
+/// What a match is worth.
+pub const EXACT: i32 = 1000
+/// All but the ending, such as `.txt`.
+pub const STEM: i32 = 980
+pub const START: i32 = 900
+/// At the start of a later word.
+pub const WORD: i32 = 800
+/// Across spaces and dashes: `screenshot` in `Screen Shot`.
+pub const JOINED: i32 = 700
+pub const INSIDE: i32 = 550
+/// One typing slip, in a word of four letters or more.
+pub const SLIP: i32 = 500
+/// Letters left out: `cfg` for `config`. Each one costs `GAP`.
+pub const SHORT: i32 = 450
+pub const GAP: i32 = 10
+/// What a whole word is worth over the start of one, with `START` and `WORD`.
+pub const WHOLE: i32 = 10
+
+/// Longer texts are searched for the word as it is, but not for abbreviations and slips.
+priv const LOOSE_IN: u64 = 256
+
+pub struct Word {
+    /// In lower case, without accents.
+    pub text: Vec<u8>
+    /// The same without dashes, dots and the like.
+    pub bare: Vec<u8>
+    priv look: Look
+}
+
+/// What to look for in a name: letters, each 32 times.
+priv struct Look {
+    first: simd<u8, 32>
+    /// The letter after the first, unless the word is just `one`.
+    then: simd<u8, 32>
+    one: bool
+    bare: simd<u8, 32>
+    /// The second letter, which may be swapped with the first in a longer word.
+    second: simd<u8, 32>
+}
+
+/// `.None` if nothing of it can be searched for.
+pub fn Word.new(word: str) -> Option<Word> {
+    let text = std.bytes.of_str(needle(word))
+    let bare: Vec<u8> = [b for b in text if !is_gap(b)]
+    if text.is_empty() {
+        return .None
+    }
+    let one = text.len() == 1
+    let second = letter(text, 0)
+    let look = Look {
+        first: splat(text[0])
+        then: splat(text[if one { 0 } else { 1 }])
+        one
+        bare: splat(if bare.is_empty() { text[0] } else { bare[0] })
+        second: splat(text[if text.len() < 4 || second == text.len() { 0 } else { second }])
+    }
+    .Some(Word { text, bare, look })
+}
+
+/// The same word, but only as it is written: without abbreviations and typing slips.
+pub fn Word.plain(w: Word) -> Word { Word { bare: [], ..w.clone() } }
+
+/// A byte between words.
+@inline(always)
+pub fn is_gap(b: u8) -> bool {
+    !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b >= 128)
+}
+
+/// Whether a word starts at `i`: after a gap, at a capital, or at a digit after a letter.
+@inline(always)
+pub fn starts(b: [u8], from: u64, i: u64) -> bool {
+    if i == from || is_gap(b[i - 1]) {
+        return true
+    }
+    let capital = b[i] >= 'A' && b[i] <= 'Z' && !(b[i - 1] >= 'A' && b[i - 1] <= 'Z')
+    let number = is_digit(b[i]) && !is_digit(b[i - 1])
+    capital || number
+}
+
+@inline(always)
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+@inline(always)
+priv fn low(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// How well `w` fits the name `b[from..to]`, or 0.
+pub fn grade(w: Word, b: [u8], from: u64, to: u64) -> i32 {
+    look(w, b, from, to, true)
+}
+
+/// Whether a word in the name is `w` with one typing slip.
+pub fn slips(w: Word, b: [u8], from: u64, to: u64) -> bool {
+    look(w, b, from, to, false) == SLIP
+}
+
+/// Without `all`, only for slips. File search asks this of some ten thousand names on each key, so it looks
+/// only where `places` says that it may help, which in most names is nowhere.
+@inline
+priv fn look(w: Word, b: [u8], from: u64, to: u64, all: bool) -> i32 {
+    let best: i32 = 0
+    let window = from
+    while window < to && best < WORD {
+        let some = w.look.places(b, from, window)
+        if to - window < 32 {
+            some &= (1u32 << (to - window).to_u32()) - 1
+        }
+        if some != 0 {
+            best = std.num.max(best, look_at(w, b, from, to, window, some, all))
+        }
+        window += 32
+    }
+    best
+}
+
+/// The best match at one of the places `some` after `window`.
+@inline(never)
+priv fn look_at(w: Word, b: [u8], from: u64, to: u64, window: u64, some: u32, all: bool) -> i32 {
+    let t: [u8] = w.text
+    let loose = to - from <= LOOSE_IN && !w.bare.is_empty()
+    let best: i32 = 0
+    let left = some
+    while left != 0 {
+        let at = window + left.trailing_zeros().to_u64()
+        left &= left - 1
+        let start = starts(b, from, at)
+        if all && fits(t, b, at, to) {
+            if !start {
+                best = std.num.max(best, INSIDE)
+            } else if at > from {
+                return WORD + ends(b, at + t.len, to)
+            } else if at + t.len == to {
+                return EXACT
+            } else {
+                return if is_ending(b, at + t.len, to) { STEM } else { START + ends(b, at + t.len, to) }
+            }
+        }
+        if !start || !loose {
+            continue
+        }
+        if best < SLIP && t.len >= 4 && !is_gap(b[at]) && is_slip(t, b, at, to) {
+            best = SLIP
+        }
+        if all && low(b[at]) == w.bare[0] && spread(w.bare, b, at, to) is .Some((skipped, _)) {
+            best = std.num.max(best, loosely(w, skipped))
+        }
+    }
+    best
+}
+
+/// Which of the 32 places from `at` on are worth a closer look: where the word goes on for two letters, or
+/// where it may start and a word may start too. Some of them are not.
+@inline
+priv fn Look.places(l: Look, b: [u8], from: u64, at: u64) -> u32 {
+    if at == 0 || at + 33 > b.len {
+        // Too near to an end to load that much.
+        return std.u32.MAX
+    }
+    let v = std.simd.u8x32.load(b, at)
+    let low = v | splat(0)
+    let first = (low == l.first).bitmask()
+    let any = first | (low == l.bare).bitmask() | (low == l.second).bitmask()
+    if any == 0 {
+        return 0
+    }
+    let before = std.simd.u8x32.load(b, at - 1) | splat(0)
+    let inside = std.simd.u8x32.in_range(v, 'a', 'z').bitmask() & std.simd.u8x32.in_range(before, 'a', 'z').bitmask()
+    if at == from {
+        inside &= ~1u32
+    }
+    let pairs = if l.one { first } else { first & ((std.simd.u8x32.load(b, at + 1) | splat(0)) == l.then).bitmask() }
+    pairs | any & ~inside
+}
+
+@inline(always)
+priv fn splat(b: u8) -> simd<u8, 32> {
+    std.simd.u8x32.splat(b | 0x20)
+}
+
+@inline(always)
+priv fn ends(b: [u8], at: u64, to: u64) -> i32 {
+    if at == to || is_gap(b[at]) { WHOLE } else { 0 }
+}
+
+/// More than three letters left out for each that was typed are too many.
+priv fn loosely(w: Word, skipped: u64) -> i32 {
+    if skipped == 0 {
+        JOINED
+    } else if skipped <= 3 * w.bare.len() {
+        SHORT - std.num.min(skipped, 20).to_i32() * GAP
+    } else {
+        0
+    }
+}
+
+@inline(always)
+priv fn fits(t: [u8], b: [u8], at: u64, to: u64) -> bool {
+    if at + t.len > to || t.len > 0 && low(b[at]) != t[0] {
+        return false
+    }
+    for i in 0..t.len {
+        if low(b[at + i]) != t[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether what is left of the name is one ending such as `.txt`.
+priv fn is_ending(b: [u8], at: u64, to: u64) -> bool {
+    if b[at] != '.' || to - at > 6 || to - at < 2 {
+        return false
+    }
+    for i in at + 1..to {
+        if is_gap(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// How many letters are left out between those of `t` in the word at `start` and those after it, and
+/// whether each was looked for at the start of a word first. `.None` if they do not follow in order, or if
+/// nobody would recognise the word: when a run of letters from inside a word is mixed with other words, as
+/// `time` in `S[t]art [I]nput [Me]thod`.
+priv fn spread(t: [u8], b: [u8], start: u64, to: u64) -> Option<(u64, bool)> {
+    let (plain, clear) = left_out(t, b, start, to, false) ?? return .None
+    if plain == 0 {
+        return .Some((0, false))
+    }
+    // Rather letters that start words.
+    if left_out(t, b, start, to, true) is .Some((skipped, true)) {
+        return .Some((skipped, true))
+    }
+    if clear { .Some((plain, false)) } else { .None }
+}
+
+/// The letters left out, and whether one would recognise the word.
+priv fn left_out(t: [u8], b: [u8], start: u64, to: u64, firsts: bool) -> Option<(u64, bool)> {
+    let skipped: u64 = 0
+    let inside = false
+    let at = start
+    for i in 1..t.len {
+        let (next, found) = after(t[i], b, start, at, to, firsts) ?? return .None
+        if found > next && starts(b, start, found) {
+            // The rest of a word counts as one.
+            skipped += 1
+        } else {
+            skipped += found - next
+            inside = inside || found > next
+        }
+        at = found
+    }
+    let crossed = false
+    if inside {
+        for i in start + 1..at + 1 {
+            crossed = crossed || starts(b, start, i)
+        }
+    }
+    .Some((skipped, !crossed))
+}
+
+/// The next letter after the one at `at`, and where `c` comes: next, or with `firsts` where it starts a word
+/// if it does so anywhere.
+@inline
+priv fn after(c: u8, b: [u8], start: u64, at: u64, to: u64, firsts: bool) -> Option<(u64, u64)> {
+    let next = at + 1
+    while next < to && is_gap(b[next]) {
+        next += 1
+    }
+    let found: Option<u64> = .None
+    for j in next..to {
+        if low(b[j]) == c {
+            if j == next || !firsts || starts(b, start, j) {
+                return .Some((next, j))
+            }
+            if found is .None {
+                found = .Some(j)
+            }
+        }
+    }
+    .Some((next, found ?? return .None))
+}
+
+/// Whether the word at `at` is `t` with one letter missing, too many, wrong, or swapped with the next. The
+/// word may go on after that, since people see results while they type.
+priv fn is_slip(t: [u8], b: [u8], at: u64, to: u64) -> bool {
+    let k: u64 = 0
+    while k < t.len && at + k < to && low(b[at + k]) == t[k] {
+        k += 1
+    }
+    // Back to where a letter starts.
+    while k > 0 && k < t.len && t[k] & 0xc0 == 0x80 {
+        k -= 1
+    }
+    let p = at + k
+    if k == t.len || p >= to {
+        // All fits but a last letter too many.
+        return p >= to && t.len - k == letter(t, k)
+    }
+    let mine = letter(t, k)
+    let theirs = letter(b, p)
+    let rest = t[k + mine..t.len]
+    if k > 0 {
+        // One too many in the name, one missing, a wrong one.
+        if fits(t[k..t.len], b, p + theirs, to) || rest.len > 0 && fits(rest, b, p + theirs, to) {
+            return true
+        }
+        if fits(rest, b, p, to) && (rest.len > 0 && t.len >= 6 || p + rest.len >= to || is_gap(b[p + rest.len])) {
+            return true
+        }
+    }
+    rest.len > 0 && fits(rest[0..letter(rest, 0)], b, p, to) && fits(t[k..k + mine], b, p + theirs, to)
+        && fits(rest[letter(rest, 0)..rest.len], b, p + theirs + mine, to)
+}
+
+/// Bytes of the letter at `i`.
+@inline(always)
+priv fn letter(b: [u8], i: u64) -> u64 {
+    let n: u64 = 1
+    while i + n < b.len && b[i + n] & 0xc0 == 0x80 {
+        n += 1
+    }
+    n
+}
+
+/// Which bytes of a name `w` matched with this grade. None for a slip.
+pub fn marks(w: Word, name: [u8], graded: i32) -> Vec<u64> {
+    for at in 0..name.len {
+        let start = starts(name, 0, at)
+        if graded == INSIDE || graded >= WORD {
+            if (start || graded == INSIDE) && fits(w.text, name, at, name.len) {
+                return [i for i in at..at + w.text.len()]
+            }
+        } else if graded != SLIP && start && !w.bare.is_empty() && low(name[at]) == w.bare[0] {
+            if spread(w.bare, name, at, name.len) is .Some((skipped, firsts)) && graded == loosely(w, skipped) {
+                let out: Vec<u64> = [at]
+                for i in 1..w.bare.len() {
+                    let (_, found) = after(w.bare[i], name, at, out[i - 1], name.len, firsts) ?? return []
+                    out.push(found)
+                }
+                return out
+            }
+        }
+    }
+    []
+}

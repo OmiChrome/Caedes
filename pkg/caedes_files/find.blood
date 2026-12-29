@@ -1,0 +1,383 @@
+/// Searching the index: one pass from front to back. The signs of a folder's entries stand together, and
+/// only names whose sign has the letters of the search are looked at. Nothing stays in memory afterwards.
+namespace cae.files
+
+/// Rows shown.
+priv const SHOWN: u64 = 50
+/// Kept while searching, in case some of the files are gone. If too many are, further passes look for more.
+priv const KEPT: u64 = 80
+priv const PASSES: u64 = 5
+priv const MOST_WORDS: u64 = 8
+/// The word is in the name of a folder on the way to the file.
+priv const PATH: i32 = 300
+/// Added for a file opened from here before.
+priv const BEFORE: i32 = 150
+/// Below every score.
+priv const NONE: i32 = -1000
+
+priv struct Term {
+    word: cae.search.Word
+    /// Bits that must be in an entry's sign.
+    want: u64
+    /// The bit for a word that starts alike. Without it the letters can only be inside a word.
+    start: u64
+    /// The bits from `FIRST` on, for a name that starts alike.
+    first: u64
+}
+
+priv fn terms(query: str) -> Vec<Term> {
+    let out: Vec<Term> = []
+    for text in query.split_whitespace() {
+        if out.len() < MOST_WORDS && cae.search.Word.new(text) is .Some(word) {
+            if word.text.len() < 3 {
+                // Two letters with others between them are in too many names to tell anything.
+                word.bare.clear()
+            }
+            let b = word.text[0]
+            out.push(Term { word: word.clone(), want: letters(word.text), start: start_of(b), first: first_of(b) })
+        }
+    }
+    out
+}
+
+/// How well a word fits a name. Shortened words with more letters left out than typed do not count here:
+/// among so many names there are always some.
+@inline
+priv fn grade(t: Term, b: [u8], from: u64, to: u64) -> i32 {
+    let g = cae.search.grade(t.word, b, from, to)
+    let least = cae.search.SHORT - std.num.min(t.word.bare.len(), 20).to_i32() * cae.search.GAP
+    if g < least { 0 } else { g }
+}
+
+/// Whether a slip may have brought in the one letter that a name with this sign does not have. The first
+/// letter is right then.
+@inline
+priv fn may_slip(t: Term, sign: u64) -> bool {
+    let lacking = t.want & ~sign
+    lacking & (lacking - 1) == 0 && t.word.text.len() > 3 && sign & t.start == t.start
+}
+
+priv struct Hit {
+    path: str
+    score: i32
+    /// Bytes of the name.
+    len: u64
+    /// Every word fits a whole word or the start of one.
+    strong: bool
+}
+
+@inline
+priv fn better(a: Hit, b: Hit) -> bool {
+    if a.score != b.score {
+        a.score > b.score
+    } else if a.len != b.len {
+        a.len < b.len
+    } else {
+        a.path < b.path
+    }
+}
+
+priv struct Finder {
+    terms: Vec<Term>
+    /// Bytes of all words.
+    typed: u64 = 0
+    kind: u64
+    /// Nothing else was found so far, so names that fit with a typing slip count.
+    slips: bool = false
+    /// The best so far, best first.
+    hits: Vec<Hit> = []
+    /// Only hits worse than this one: the last of the pass before.
+    after: Option<Hit> = .None
+    /// Folders that are gone, with a slash at the end.
+    dead: Vec<str> = []
+    /// Best first, and all still there.
+    files: Vec<Row> = []
+}
+
+/// The best files for `query`, at most `most`. `kind` is 0 for all.
+priv fn find(query: str, kind: u64, most: u64) -> (Vec<Row>, State) needs { std.sys.Fs, std.sys.Env } {
+    let home = home_dir()
+    let path = index_file() ?? return ([], .Search { index: false, cut: false })
+    let before = history()
+    if (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)) is .Ok(fd) {
+        defer std.sys.Fs.close_quiet(move fd)
+        let got = try find_in(fd, terms(query), home, kind, before, most)
+        if got is .Ok((files, state)) {
+            return (files.clone(), state)
+        }
+        // Damaged: without the file `stale` says so, and the next worker makes a new one.
+        let _ = try std.sys.Fs.remove(path)
+    }
+    let f = Finder { terms: terms(query), kind }
+    recall(mut f, before, home)
+    take(mut f, most)
+    (f.files.clone(), .Search { index: false, cut: false })
+}
+
+priv fn find_in(fd: std.os.Fd, move terms: Vec<Term>, home: str, kind: u64, before: Vec<str>, most: u64) -> (Vec<Row>, State) needs { std.sys.Fs } fails { Broken } {
+    let foot = read_foot(fd, home)?
+    let f = Finder { terms: move terms, kind }
+    for t in f.terms {
+        f.typed += t.word.text.len()
+    }
+    f.slips = f.typed > 3
+    for _ in 0..if f.terms.is_empty() { 0 } else { PASSES } {
+        f.hits.clear()
+        search(mut f, fd, foot, if home == "/" { "" } else { home })?
+        recall(mut f, before, home)
+        f.after = f.hits.get_cloned(KEPT - 1)
+        take(mut f, most)
+        if f.after is .None || f.files.len() == most {
+            break
+        }
+    }
+    (f.files.clone(), .Search { index: true, cut: foot.cut })
+}
+
+/// Move hits that are still there to `files`.
+priv fn take(mut f: Finder, most: u64) needs { std.sys.Fs } {
+    for h in f.hits {
+        if f.files.len() == most {
+            return
+        }
+        if is_dead(f, h.path) || f.files.any({ r => r.path == h.path }) {
+            continue
+        }
+        if row(h.path, f.kind) is .Some(r) {
+            f.files.push(Row { best: h.strong, marks: marked(f.terms, base(h.path)), ..r })
+            continue
+        }
+        // Of the folders above it, the highest that is gone too: nothing below that needs a look.
+        let above = std.path.parent(h.path) ?? continue
+        while !(std.sys.Fs.exists(above) ?? true) {
+            f.dead.push("$above/")
+            above = std.path.parent(above) ?? break
+        }
+    }
+}
+
+priv fn is_dead(f: Finder, path: str) -> bool {
+    f.dead.any { d => path.starts_with(d) }
+}
+
+/// Files opened before that fit the search.
+priv fn recall(mut f: Finder, before: Vec<str>, home: str) {
+    for path in before {
+        let parts = (if path.starts_with("$home/") { path[home.len() + 1..path.len()].clone() } else { path.clone() }).split("/")
+        let given: u32 = 0
+        for i in 0..parts.len() - 1 {
+            given |= fitting(f.terms, lowered(parts[i]))
+        }
+        let name = lowered(base(path))
+        if fit(f, name, 0, name.len(), sign_of(name), given) is .Some((score, strong, slip)) {
+            keep(mut f, Hit { path: path.clone(), score: score + BEFORE, len: name.len(), strong }, slip)
+        }
+    }
+}
+
+/// Which words fit a folder's name, from the start of a word on: one bit for each.
+priv fn fitting(terms: Vec<Term>, name: str) -> u32 {
+    let out: u32 = 0
+    for i in 0..terms.len() {
+        let g = grade(terms[i], name, 0, name.len())
+        if g > 0 && g != cae.search.INSIDE && g != cae.search.SLIP {
+            out |= 1u32 << i.to_u32()
+        }
+    }
+    out
+}
+
+/// How well all words together fit a name. Each must fit it or a folder above it (`given`), and at least
+/// one the name. Gives the score, whether it is strong, and whether there is a typing slip in it.
+priv fn fit(f: Finder, b: [u8], from: u64, to: u64, sign: u64, given: u32) -> Option<(i32, bool, bool)> {
+    let sum: i32 = 0
+    let typed: u64 = 0
+    let strong = true
+    let slip = false
+    for i in 0..f.terms.len() {
+        let t: view Term = f.terms[i]
+        let g: i32 = 0
+        if t.want & ~sign == 0 {
+            g = grade(t, b, from, to)
+        } else if f.slips && may_slip(t, sign) && cae.search.slips(t.word, b, from, to) {
+            g = cae.search.SLIP
+        }
+        slip = slip || g == cae.search.SLIP
+        if g > 0 {
+            sum += g
+            typed += t.word.text.len()
+            strong = strong && g >= cae.search.WORD
+        } else if given & (1u32 << i.to_u32()) != 0 {
+            sum += PATH
+        } else {
+            return .None
+        }
+    }
+    if typed == 0 {
+        return .None
+    }
+    .Some((sum / f.terms.len().to_i32() - extra(to - from, typed) - leftover(b, from, to), strong, slip))
+}
+
+/// The most that all words can get in a name of `n` bytes with this sign, or `NONE`.
+@inline
+priv fn bound(f: Finder, sign: u64, n: u64, given: u32) -> i32 {
+    let sum: i32 = 0
+    for i in 0..f.terms.len() {
+        let t: view Term = f.terms[i]
+        if t.want & ~sign == 0 {
+            sum += if sign & t.start != t.start {
+                cae.search.INSIDE
+            } else if sign & FIRSTS != t.first {
+                cae.search.WORD + cae.search.WHOLE
+            } else if n > t.word.text.len() + 6 {
+                cae.search.START + cae.search.WHOLE
+            } else {
+                cae.search.EXACT
+            }
+        } else if f.slips && may_slip(t, sign) {
+            sum += cae.search.SLIP
+        } else if given & (1u32 << i.to_u32()) != 0 {
+            sum += PATH
+        } else {
+            return NONE
+        }
+    }
+    sum / f.terms.len().to_i32() - extra(n, f.typed)
+}
+
+/// What a name of `n` bytes loses for those that were not typed.
+@inline
+priv fn extra(n: u64, typed: u64) -> i32 {
+    std.num.min(n.saturating_sub(typed), 60).to_i32()
+}
+
+/// What editors and compilers leave behind ranks lower, as in the reference.
+priv fn leftover(b: [u8], from: u64, to: u64) -> i32 {
+    let last = b[to - 1]
+    if last == '~' || last == '#' && b[from] == '#' {
+        300
+    } else if to - from > 2 && last == 'o' && b[to - 2] == '.' {
+        200
+    } else if to - from > 4 && (last == 'p' || last == 'o' || last == 'm') && b[to - 4..to - 1] == b".sw" {
+        200
+    } else {
+        0
+    }
+}
+
+priv fn keep(mut f: Finder, move h: Hit, slip: bool) {
+    if f.after is .Some(last) && !better(last, h) || slip && !f.slips || is_dead(f, h.path) {
+        return
+    }
+    if f.slips && !slip {
+        f.slips = false
+        f.hits.clear()
+    }
+    f.hits.insert_top_k(move h, KEPT) { a, b => better(a, b) }
+}
+
+/// The worst score that still counts.
+@inline
+priv fn floor(f: Finder) -> i32 {
+    if f.hits.len() < KEPT { NONE } else { f.hits[KEPT - 1].score }
+}
+
+priv fn search(mut f: Finder, fd: std.os.Fd, foot: Foot, home: str) needs { std.sys.Fs } fails { Broken } {
+    let r = Reader { end: foot.size }
+    // The words that fit each folder on the way to the one at hand.
+    let way: Vec<u32> = []
+    while r.read_block(fd)? is .Some(k) {
+        let given: u32 = 0
+        if f.terms.len() > 1 {
+            if k.depth > way.len() {
+                fail Broken {}
+            }
+            way.truncate(k.depth)
+            given = if k.depth == 0 { 0 } else { way[k.depth - 1] }
+            if f.terms.any({ t => k.sign & (t.want | t.start) == t.want | t.start }) {
+                given |= fitting(f.terms, lowered(base(k.folder(r.bytes)?)))
+            }
+            way.push(given)
+        }
+        look_in(mut f, r.bytes, k, given, home)?
+    }
+}
+
+/// Look at the entries of one block.
+priv fn look_in(mut f: Finder, b: [u8], k: Block, given: u32, home: str) fails { Broken } {
+    let least = floor(f)
+    let one = f.terms.len() == 1
+    let first: view Term = f.terms[0]
+    // Once enough names start with the word, nothing else counts any more.
+    let begins = one && least >= cae.search.WORD + cae.search.WHOLE
+    // An entry needs all bits of `want` or of `other`: with a slip it may lack a letter.
+    let want: u64 = if begins { first.first } else { 0 }
+    for i in 0..f.terms.len() {
+        if given & (1u32 << i.to_u32()) == 0 {
+            want |= f.terms[i].want
+        }
+    }
+    if one && least >= cae.search.INSIDE {
+        want |= first.start
+    }
+    let other = if !f.slips { want } else if one { first.start } else { 0 }
+    let next: u64 = 0
+    loop {
+        let i = next_like(b, k, next, want, other)
+        if i == k.count {
+            break
+        }
+        next = i + 1
+        let sign = std.bytes.load_u64_le(b, k.signs + i * 8)
+        if f.kind != 0 && sign & KIND != f.kind {
+            continue
+        }
+        let (from, to, _) = k.span(b, i)?
+        if bound(f, sign, to - from, given) <= least || begins && !b[from..to].starts_with(first.word.text) {
+            continue
+        }
+        if fit(f, b, from, to, sign, given) is .Some((fits, strong, slip)) {
+            let score = fits - std.num.min(k.depth, 10).to_i32()
+            if score >= least {
+                let folder = k.folder(b)?
+                let path = "$home/$folder${if folder.is_empty() { "" } else { "/" }}${k.spelling(b, i)?}"
+                keep(mut f, Hit { path, score, len: to - from, strong }, slip)
+                least = floor(f)
+            }
+        }
+    }
+}
+
+/// The next entry from `from` on whose sign has all bits of `want` or all of `other`, or the number of
+/// entries. Looks at four at a time.
+priv fn next_like(b: [u8], k: Block, from: u64, want: u64, other: u64) -> u64 {
+    let i = from
+    let (wants, others) = (four(want), four(other))
+    while i + 4 <= k.count {
+        let signs = std.simd.u32x8.load(b, k.signs + i * 8)
+        // One bit for each half of a sign.
+        let halves = ((signs & wants) == wants).bitmask()
+        let more = ((signs & others) == others).bitmask()
+        let whole = (halves & (halves >> 1u32) | more & (more >> 1u32)) & 0x55
+        if whole != 0 {
+            return i + (whole.trailing_zeros() / 2).to_u64()
+        }
+        i += 4
+    }
+    while i < k.count {
+        let sign = std.bytes.load_u64_le(b, k.signs + i * 8)
+        if sign & want == want || sign & other == other {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+@inline
+priv fn four(sign: u64) -> simd<u32, 8> {
+    let low = (sign & 0xffffffff).to_u32()
+    let high = (sign >> 32u32).to_u32()
+    std.simd.u32x8.from_array([low, high, low, high, low, high, low, high])
+}

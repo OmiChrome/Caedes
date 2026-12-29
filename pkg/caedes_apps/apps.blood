@@ -1,0 +1,259 @@
+/// The list of applications, and what to run for each.
+namespace cae.apps
+
+/// Limits on one reading of the folders. A desktop has a few hundred files in a dozen folders; links
+/// that lead in circles would otherwise never end.
+priv const MAX_FILE: u64 = 256 * 1024
+priv const MAX_FILES: u64 = 4000
+priv const MAX_FOLDERS: u64 = 256
+priv const MAX_DEPTH: u64 = 4
+/// Bytes that all applications together may keep in memory. 200 usual ones take about 150 KB. What
+/// does not fit is left out, the last by id first.
+priv const MAX_LIST: u64 = 4 * 1024 * 1024
+
+/// A desktop file, its id, and its place, by data folder and then as found: the first of an id counts.
+priv struct Found {
+    id: str
+    path: str
+    order: u64
+}
+
+priv struct Link {
+    dir: str
+    prefix: str
+    depth: u64
+    order: u64
+}
+
+priv struct Walk {
+    files: Vec<Found> = []
+    folders: Vec<str> = []
+    /// Where each folder taken in really is.
+    seen: Set<str> = Set.new()
+    /// Folders behind a link.
+    links: Vec<Link> = []
+}
+
+/// `$XDG_DATA_HOME`, then `$XDG_DATA_DIRS`, each once.
+pub fn data_dirs() -> Vec<str> needs { std.sys.Env } {
+    dirs("XDG_DATA_HOME", ".local/share", "XDG_DATA_DIRS", "/usr/local/share:/usr/share")
+}
+
+/// `$XDG_CONFIG_HOME`, then `$XDG_CONFIG_DIRS`, each once.
+priv fn config_dirs() -> Vec<str> needs { std.sys.Env } {
+    dirs("XDG_CONFIG_HOME", ".config", "XDG_CONFIG_DIRS", "/etc/xdg")
+}
+
+priv fn dirs(own: str, at_home: str, others: str, usual: str) -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = [cae.file.base(own, at_home) ?? ""]
+    for d in (std.sys.Env.var_non_empty(others) ?? usual.clone()).split(":") {
+        all.push(d.clone())
+    }
+    let out: Vec<str> = []
+    for d in all {
+        // The specification has relative ones ignored.
+        if d.starts_with("/") {
+            let clean = std.path.normalize(d)
+            if !out.contains(clean) {
+                out.push(clean)
+            }
+        }
+    }
+    out
+}
+
+priv fn walk() -> Walk needs { std.sys.Fs, std.sys.Env } {
+    let w = Walk {}
+    let order: u64 = 0
+    for d in data_dirs() {
+        w.folder(Link { dir: std.path.join(d, "applications"), prefix: "", depth: 0, order })
+        order += 1
+    }
+    // Links come last: one that leads to a folder we know anyway must not take its place, since the
+    // ids would then be others.
+    let i: u64 = 0
+    while i < w.links.len() {
+        let l = w.links[i].clone()
+        w.folder(l)
+        i += 1
+    }
+    w
+}
+
+/// Take in one folder, unless it was before under another name. `prefix` is what its place adds to the ids: `kde-` below `kde/`.
+priv fn Walk.folder(mut w: Walk, at: Link) needs { std.sys.Fs } {
+    let Link { dir, prefix, depth, order } = at.clone()
+    let real = std.sys.Fs.resolve(dir) ?? return
+    if w.seen.len() == MAX_FOLDERS || !w.seen.insert(real) {
+        return
+    }
+    let list = std.sys.Fs.list(dir) ?? return
+    for e in list {
+        if e.kind != .Dir && e.name.ends_with(".desktop") && w.files.len() < MAX_FILES {
+            w.files.push(Found { id: "$prefix${e.name}", path: std.path.join(dir, e.name), order: order << 32 | w.files.len() })
+        } else if (e.kind == .Dir || e.kind == .Symlink) && depth < MAX_DEPTH && !e.name.starts_with(".") {
+            let next = Link { dir: std.path.join(dir, e.name), prefix: "$prefix${e.name}-", depth: depth + 1, order }
+            if e.kind == .Dir {
+                w.folder(next)
+            } else if w.links.len() < MAX_FOLDERS {
+                w.links.push(next)
+            }
+        }
+    }
+    // Also one without applications: a folder with some may be made in it.
+    w.folders.push(dir.clone())
+}
+
+/// Where application folders may be, whether they exist or not.
+pub fn roots() -> Vec<str> needs { std.sys.Env } {
+    [std.path.join(d, "applications") for d in data_dirs()]
+}
+
+/// The folders to watch for changes: all that exist.
+pub fn folders() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    walk().folders.clone()
+}
+
+/// The languages to read names in, best first: `LANGUAGE`, then the locale for messages.
+pub fn languages() -> Vec<str> needs { std.sys.Env } {
+    let locale = std.sys.Env.var_non_empty("LC_ALL")
+        ?? std.sys.Env.var_non_empty("LC_MESSAGES")
+        ?? std.sys.Env.var_non_empty("LANG")
+        ?? "C"
+    let out: Vec<str> = []
+    // Like gettext: the C locale switches translation off, whatever LANGUAGE says.
+    if locale_forms(locale).is_empty() {
+        return out
+    }
+    let wanted = (std.sys.Env.var("LANGUAGE") ?? "").split(":")
+    wanted.push(locale)
+    for l in wanted {
+        for form in locale_forms(l) {
+            if !out.contains(form) {
+                out.push(form.clone())
+            }
+        }
+        // Untranslated names are English, so languages after it never get a turn.
+        if l.starts_with("en") && !out.is_empty() {
+            break
+        }
+    }
+    out
+}
+
+/// Every visible application, by the Desktop Entry and XDG base folder rules, for this desktop and language.
+pub fn load() -> Vec<App> needs { std.sys.Fs, std.sys.Env } {
+    let langs = languages()
+    let desktops = (std.sys.Env.var("XDG_CURRENT_DESKTOP") ?? "").split(":")
+    let w = walk()
+    w.files.sort_by { (a: Found, b: Found) -> Ordering =>
+        if a.id != b.id { a.id.cmp(b.id) } else { a.order.cmp(b.order) }
+    }
+    let out: Vec<App> = []
+    let bytes: u64 = 0
+    for i in 0..w.files.len() {
+        let f: view Found = w.files[i]
+        // The first file of an id counts even if it only hides the others.
+        if i > 0 && w.files[i - 1].id == f.id {
+            continue
+        }
+        let text = std.sys.Fs.read_regular_bounded(f.path, MAX_FILE) ?? continue
+        if parse(text, f.id, f.path, langs, desktops) is .Some(p) && p.shown && !p.quiet && (p.try_exec.is_empty() || find_program(p.try_exec) is .Found(_)) {
+            let more = size_of_app(p.app)
+            if bytes + more > MAX_LIST {
+                continue
+            }
+            bytes += more
+            out.push(p.app.clone())
+        }
+    }
+    out
+}
+
+pub enum Program {
+    Found(str)
+    /// A file is there, but may not be run.
+    Locked
+    Missing
+}
+
+/// Look a program up as the kernel would: a name in `$PATH`, or a path as it stands.
+pub fn find_program(name: str) -> Program needs { std.sys.Fs, std.sys.Env } {
+    if name.contains("/") {
+        return program_at(name)
+    }
+    let locked = false
+    for d in (std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin").split(":") {
+        if d.starts_with("/") {
+            match program_at(std.path.join(d, name)) {
+                .Found(p) => return .Found(p)
+                .Locked => locked = true
+                .Missing => {}
+            }
+        }
+    }
+    if locked { .Locked } else { .Missing }
+}
+
+priv fn program_at(path: str) -> Program needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .Missing
+    if s.kind != .File {
+        return .Missing
+    }
+    // Filesystems without permissions, such as the one in tests, give mode 0.
+    if s.mode == 0 || s.mode & 0o111 != 0 { .Found(path.clone()) } else { .Locked }
+}
+
+pub fn entry(a: App) -> cae.Entry {
+    cae.Entry {
+        id: "app:${a.id}"
+        title: a.name.clone()
+        subtitle: if a.generic == a.name { "" } else { a.generic.clone() }
+        icon: if a.icon.is_empty() { .Line("windows") } else { .Theme(a.icon.clone()) }
+        kind: "Application"
+        keywords: a.keywords.clone()
+    }
+}
+
+/// What to run. `action` is empty for the application itself.
+pub fn launch(a: App, action: str) -> cae.Launch fails { cae.Failed } {
+    let exec = a.exec.clone()
+    if !action.is_empty() {
+        let .Some(i) = a.actions.find_index({ x => x.id == action }) else {
+            fail cae.Failed { what: "${a.name} no longer offers this action" }
+        }
+        exec = a.actions[i].exec.clone()
+    }
+    let argv = split_exec(exec, a.name, a.icon, a.path)
+    if argv.is_empty() {
+        fail cae.Failed { what: "${a.name} does not say which program to run" }
+    }
+    cae.Launch { argv, dir: a.dir.clone(), terminal: a.terminal, app: a.id.clone() }
+}
+
+/// A value from KDE's settings: the user's file, then the defaults of the global theme, then the system's.
+pub fn kde_setting(group: str, key: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let files: Vec<str> = []
+    for d in config_dirs() {
+        files.push(std.path.join(d, "kdeglobals"))
+        if files.len() == 1 {
+            files.push(std.path.join(d, "kdedefaults/kdeglobals"))
+        }
+    }
+    for f in files {
+        let text = std.sys.Fs.read_regular_bounded(f, MAX_FILE) ?? continue
+        let out = ""
+        let ini = Ini {}
+        while ini.next(text) is .Some(p) {
+            let k = p.name(text)
+            // Both may carry flags, as in `Theme[$e]` and `[Icons][$i]`.
+            if (ini.group == group || ini.group.starts_with("$group][$$")) && (k == key || k.starts_with("$key[$$")) {
+                out = unescape(p.raw(text))
+            }
+        }
+        if !out.is_empty() {
+            return out
+        }
+    }
+    ""
+}

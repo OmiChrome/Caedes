@@ -1,0 +1,246 @@
+namespace cae.clip
+
+priv const DAY: u64 = 86400
+/// Friday, 15 January 2027, 08:00 UTC. Ids count from the time of the first copy.
+priv const NOW: u64 = 1800000000
+
+priv fn home() needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("HOME", "/home/user")
+}
+
+priv fn dir() -> str needs { std.sys.Env } { folder() ?? "" }
+
+/// Copy bytes as the watcher would hand them over.
+priv fn copy_in(kind: Kind, format: str, bytes: [u8], now: u64) needs { Disk } fails { cae.Failed, std.sys.IoError } {
+    let path = incoming(format)?
+    std.sys.Fs.write(path, bytes.to_vec())?
+    let done = try keep(kind, path, "Made-up Editor", now)
+    assert !std.sys.Fs.exists(path)?
+    done?
+}
+
+priv fn text(s: str) needs { Disk } fails { cae.Failed, std.sys.IoError } {
+    copy_in(.Text, "", s, NOW)?
+}
+
+priv fn filled(n: u64, letter: u8) -> Vec<u8> { std.Vec.filled(n, letter) }
+
+priv fn png(n: u64) -> Vec<u8> {
+    let b = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x07\x80\x00\x00\x04\x38".to_vec()
+    b.append_copy(filled(n, 7))
+    b
+}
+
+/// Every item, oldest first, as `NUMBER TEXT`, with a star if it is pinned.
+priv fn all() -> Vec<str> needs { Disk } fails { cae.Failed, std.sys.IoError } {
+    let log = Log.open()?
+    defer Log.close(move log)
+    let out: Vec<str> = []
+    let w = log.walk()?
+    while w.next(log)? is .Some(r) {
+        out.push("${r.id.to_u64() - NOW}${if r.pinned { "*" } else { "" }} ${std.text.from_utf8_lossy(log.content(r, 14)?)}")
+    }
+    out.reverse()
+    out
+}
+
+/// All bytes of every file in the folder.
+priv fn disk() -> str needs { Disk } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for e in std.sys.Fs.list(dir())? {
+        std.sys.Fs.read_into("${dir()}/${e.name}", mut out)?
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// What the screen does with item N.
+priv fn act(action: str, n: u64) -> cae.Effect needs { Disk } fails { cae.Failed } {
+    let c = Clipboard.new(NOW, 0)
+    c.perform(action, "clip:${NOW + n}", "")?
+}
+
+test "copies are kept in order, and the same again moves to the front with its id and pin" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        home()
+        assert newest_text(99) == ""
+        text("one")?
+        copy_in(.Text, "", filled(LINE + 1, 'x'), NOW)?
+        copy_in(.Image, "", png(9), NOW)?
+        text("https://example.com/x")?
+        copy_in(.Files, "", "copy\nfile:///a%20b", NOW)?
+        copy_in(.Text, "text/html", "<p>made <i>up</i></p>", NOW)?
+        copy_in(.Text, "STRING", b"caf\xe9", NOW)?
+        text(" \n\t")?
+        let _ = act("pin", 1)?
+        copy_in(.Text, "", filled(LINE + 1, 'x'), NOW + 5)?
+        text("one")?
+        let strange: Option<()> = try copy_in(.Image, "", "no picture", NOW)
+        let huge: Option<()> = try copy_in(.Text, "", filled(MAX_TEXT + 1, 'x'), NOW)
+        assert strange is .None && huge is .None
+        for _ in 0..2 {
+            let kept = all()?
+            assert kept.len() == 7 && kept[5] == "1* xxxxxxxxxxxxxx" && kept[6] == "0 one"
+            assert kept[1] == "3 https://exampl" && kept[2] == "4 file:///a%20b\r" && kept[3] == "5 made up" && kept[4] == "6 caf\u{e9}"
+            assert std.sys.Fs.read("${dir()}/item-${NOW + 2}")? == png(9)
+            // Two files and a picture, and the log, whose gaps the clean-up closes.
+            assert std.sys.Fs.list(dir())?.len() == 4
+            tidy(NOW, 30)?
+        }
+        assert newest_text(2) == "on"
+    }
+}
+
+test "old and surplus copies go, pinned ones stay" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        home()
+        text("old pinned")?
+        copy_in(.Image, "", png(5), NOW)?
+        copy_in(.Text, "", "young", NOW + 9 * DAY)?
+        let _ = act("pin", 0)?
+        tidy(NOW + 31 * DAY, 30)?
+        assert all()? == ["0* old pinned", "${9 * DAY} young"]
+        assert std.sys.Fs.list(dir())?.len() == 1
+        for i in 0..KEPT_ITEMS + SLACK + 100 {
+            copy_in(.Text, "", "made-up text $i", NOW + 10 * DAY)?
+        }
+        assert all()?.len() < KEPT_ITEMS + SLACK
+        tidy(NOW + 10 * DAY, 30)?
+        assert all()?.len() == KEPT_ITEMS + 1 && all()?[0] == "0* old pinned"
+    }
+}
+
+test "damage to any byte of the log costs one item at most, and a cut only what was cut" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        home()
+        for s in ["one", "two", "three"] {
+            text(s)?
+        }
+        let path = "${dir()}/log"
+        let good = std.sys.Fs.read(path)?
+        assert good.len() == 6 * FOOT
+        for at in 0..good.len() {
+            let raw = good.clone()
+            raw[at] = raw[at] ^ 16
+            std.sys.Fs.write(path, raw)?
+            assert all()?.len() == 2
+            std.sys.Fs.write(path, good[0..at].to_vec())?
+            assert all()?.len() == at / (2 * FOOT)
+            text("new")?
+            tidy(NOW, 30)?
+            assert all()?.len() == at / (2 * FOOT) + 1 && newest_text(9) == "new"
+        }
+    }
+}
+
+test "what no record names is wiped and removed, but not a copy that is being read" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        home()
+        text("one")?
+        copy_in(.Files, "", "file:///a", NOW)?
+        for name in ["index", "text-1", "offer", "item-77", "incoming-7", "log.tmp", "picture-3-9x9"] {
+            std.sys.Fs.write("${dir()}/$name", std.bytes.of_str("left behind"))?
+        }
+        // A descriptor opened before sees what became of the file.
+        let old = std.sys.Fs.open("${dir()}/text-1", .Read)?
+        defer std.sys.Fs.close_quiet(move old)
+        std.sys.Fs.write(incoming("")?, [1])?
+        tidy(NOW, 30)?
+        assert std.sys.Fs.list(dir())?.len() == 3 && std.sys.Fs.exists(incoming("")?)? && std.sys.Fs.size(old)? == 0
+        assert all()?.len() == 2 && !disk()?.contains("left")
+        // Without its file an item is worth nothing.
+        std.sys.Fs.remove("${dir()}/item-${NOW + 1}")?
+        assert (try act("copy", 1)) is .Err(e) && e.what == "This item is damaged"
+        tidy(NOW, 30)?
+        assert all()? == ["0 one"]
+    }
+}
+
+/// Items to keep, and two with a secret. One more was deleted, so that there is a gap to close.
+priv fn with_secrets() needs { Disk, std.sys.Env.TestControl } fails { cae.Failed, std.sys.IoError } {
+    home()
+    text("pinned")?
+    text("a gap")?
+    text("made-up secret")?
+    copy_in(.Text, "", filled(LINE + 9, 'q'), NOW)?
+    text("other")?
+    let _ = act("pin", 0)?
+    let _ = act("delete", 1)?
+}
+
+/// What is done while the disk fails.
+priv fn attempt(what: str) needs { Disk } fails { cae.Failed, std.sys.IoError } {
+    match what {
+        "tidy" => tidy(NOW, 30)?
+        "again" => copy_in(.Text, "", "made-up secret", NOW)?
+        "large" => copy_in(.Text, "", filled(LINE + 9, 'q'), NOW)?
+        "pin" => {
+            let _ = act("pin", 2)?
+        }
+        _ => {
+            let _ = act("delete", 2)?
+        }
+    }
+}
+
+test "whatever write fails, nothing else is lost, and a text deleted later is nowhere on the disk" (seed: u64) {
+    // The program goes on after the failure, or the power goes at that moment. Not so for a pin, which writes
+    // one foot in place: a disk writes that whole or not at all, but this one would cut it.
+    for (what, crash) in [("tidy", false), ("again", false), ("large", false), ("pin", false), ("delete", false), ("tidy", true), ("again", true), ("large", true), ("delete", true)] {
+        let failures: u64 = 0
+        let passed: u64 = 0
+        let n: u64 = 1
+        // The numbers count from the first write of all, so the first ones never fail anything.
+        while failures == 0 || passed < 40 {
+            provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Env.Test } {
+                with_secrets()?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: n, space: 0 })
+                let done: Option<()> = try attempt(what)
+                if done is .None {
+                    failures += 1
+                    passed = 0
+                } else {
+                    passed += 1
+                }
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+                if crash {
+                    std.sim.Disk.crash(seed ^ n)
+                    // The next process has another number.
+                    if std.sys.Fs.exists(incoming("")?)? {
+                        std.sys.Fs.rename(incoming("")?, "${dir()}/incoming-7")?
+                    }
+                    tidy(NOW, 30)?
+                }
+                let kept = all()?
+                assert kept.contains("0* pinned") && kept.contains("4 other")
+                assert what == "delete" || kept.contains("2 made-up secret") || kept.contains("2* made-up secret")
+                let _ = act("delete", 2)?
+                let _ = act("delete", 3)?
+                assert !disk()?.contains("secret") && !disk()?.contains("qqq")
+                assert all()? == ["0* pinned", "4 other"]
+                tidy(NOW, 30)?
+                assert all()? == ["0* pinned", "4 other"] && std.sys.Fs.list(dir())?.len() == 1
+            }
+            n += 1
+        }
+        assert failures > 0
+    }
+}
+
+test "deleting works on a full disk" {
+    for action in ["clear", "delete"] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Env.Test } {
+            with_secrets()?
+            let used: u64 = 0
+            for e in std.sys.Fs.list(dir())? {
+                used += std.sys.Fs.stat("${dir()}/${e.name}")?.len
+            }
+            std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: used })
+            assert (try std.sys.Fs.write("${dir()}/more", [1])).is_err()
+            let _ = act(action, 2)?
+            let _ = act(action, 3)?
+            assert !disk()?.contains("secret") && !disk()?.contains("qqq")
+            assert all()? == (if action == "clear" { ["0* pinned"] } else { ["0* pinned", "4 other"] })
+        }
+    }
+}
+

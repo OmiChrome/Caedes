@@ -1,0 +1,259 @@
+/// The index file: a block for each folder, in the order of the tree, then the foot. Numbers are
+/// little-endian. A search reads it once from front to back.
+///
+///     block   0 hash of the rest, 8 size, 12 entries, 16 bytes of the path, 18 depth, 20 whether the
+///             folder goes on in the next block, 24 inode, 32 when the folder last changed in any way
+///             (`ctime`, which no program can set) or 0 to read it again, 40 sign of its own name
+///             path from the home folder on
+///             8 bytes for each entry: its sign
+///             4 bytes for each entry: where its name in lower case ends, and where the name as it is ends
+///             names in lower case without accents, each with the name as it is after it if that is another
+///     foot    0 magic, 16 hash of the home folder's path, 24 hash of all blocks, 32 whether folders were
+///             left out, 40 hash of the foot
+///
+/// The file is never changed in place: a new one takes its name, and who has the old one open reads on.
+namespace cae.files
+
+priv const HEAD: u64 = 48
+priv const FOOT: u64 = 48
+priv const MAGIC: str = "caedes-files 2\n\0"
+/// Most bytes of a block. A folder with more takes several.
+priv const BLOCK: u64 = 65536
+/// Bytes in memory at once: no less than a block.
+priv const BUFFER: u64 = 2 * BLOCK
+/// Most entries in the file. Folders past that are left out, and the screen says so.
+priv const MOST: u64 = 1000000
+/// Longest path the system takes.
+priv const LONGEST: u64 = 4095
+
+/// A sign tells most names apart from a search without a look at them. Bits 0 to 25 are the letters in a
+/// name, then come digits up to 2, other digits, and letters outside ASCII.
+priv const LOW_DIGIT: u64 = 1u64 << 26
+priv const HIGH_DIGIT: u64 = 1u64 << 27
+priv const FOREIGN: u64 = 1u64 << 28
+priv const KIND: u64 = 3u64 << 30
+priv const FOLDER: u64 = 1u64 << 30
+priv const DOCUMENT: u64 = 2u64 << 30
+priv const IMAGE: u64 = 3u64 << 30
+/// From this bit on the letters that words in the name start with, then one bit for all other starts.
+priv const STARTS: u32 = 32
+/// From this bit on a number for the first byte of the name. Different ones mean different bytes.
+priv const FIRST: u32 = 59
+priv const FIRSTS: u64 = 31u64 << FIRST
+
+/// The index is not one, or is damaged.
+@derive(Copy)
+priv struct Broken {}
+
+@inline
+priv fn sign_of_byte(b: u8) -> u64 {
+    if b >= 'a' && b <= 'z' {
+        1u64 << (b - 'a').to_u32()
+    } else if b >= 128 {
+        FOREIGN
+    } else if b >= '0' && b <= '9' {
+        if b < '3' { LOW_DIGIT } else { HIGH_DIGIT }
+    } else {
+        0
+    }
+}
+
+/// The bit for a word that starts with this byte.
+@inline
+priv fn start_of(b: u8) -> u64 {
+    let bit = sign_of_byte(b)
+    if bit > 0x3ffffff { 1u64 << (STARTS + 26) } else { bit << STARTS }
+}
+
+@inline
+priv fn first_of(b: u8) -> u64 {
+    ((sign_of_byte(b).trailing_zeros() + 1) & 31) << FIRST
+}
+
+priv fn letters(text: [u8]) -> u64 {
+    let out: u64 = 0
+    for b in text {
+        out |= sign_of_byte(b)
+    }
+    out
+}
+
+/// The sign for a name in lower case, but for its kind.
+priv fn sign_of(name: [u8]) -> u64 {
+    if name.len == 0 {
+        return 0
+    }
+    let out = letters(name) | first_of(name[0])
+    for i in 0..name.len {
+        if cae.search.starts(name, 0, i) {
+            out |= start_of(name[i])
+        }
+    }
+    out
+}
+
+/// A name as searches compare it.
+priv fn lowered(name: str) -> str {
+    if std.bytes.is_ascii(name) { name.lower() } else { cae.search.needle(name) }
+}
+
+@derive(Copy)
+priv struct Foot {
+    /// Bytes of all blocks.
+    size: u64 = 0
+    blocks: u64 = 0
+    cut: bool = false
+    /// Seconds since 1970.
+    written: i64 = 0
+}
+
+priv fn print_foot(home: str, blocks: u64, cut: bool) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(FOOT)
+    b.push_str(MAGIC)
+    b.push_u64_le(std.hash.xxh64(home, 0))
+    b.push_u64_le(blocks)
+    b.push_u64_le(if cut { 1 } else { 0 })
+    b.push_u64_le(std.hash.xxh64(b, 0))
+    b
+}
+
+/// The foot of the open index, if it is one of this home folder.
+priv fn read_foot(fd: std.os.Fd, home: str) -> Foot needs { std.sys.Fs } fails { Broken } {
+    let s = std.sys.Fs.stat_fd(fd) ?? fail Broken {}
+    if s.kind != .File || s.len < FOOT {
+        fail Broken {}
+    }
+    let b = std.bytes.Bytes.new()
+    let n = std.sys.Fs.read_at(fd, s.len - FOOT, FOOT, mut b) ?? 0
+    if n != FOOT {
+        fail Broken {}
+    }
+    let blocks = std.bytes.load_u64_le(b, 24)
+    let cut = std.bytes.load_u64_le(b, 32) != 0
+    if b.view_of() != print_foot(home, blocks, cut).view_of() {
+        fail Broken {}
+    }
+    Foot { size: s.len - FOOT, blocks, cut, written: std.i64.div_floor(s.modified.ns, 1000000000) }
+}
+
+/// Reads blocks one after another.
+struct Reader {
+    /// Where `bytes` starts in the file, and where the blocks end.
+    at: u64 = 0
+    end: u64
+    /// Where the next block starts in `bytes`.
+    next: u64 = 0
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A block that is in memory. Places count from the start of the reader's bytes.
+@derive(Copy)
+struct Block {
+    from: u64
+    size: u64
+    count: u64
+    path: u64
+    depth: u64
+    more: bool
+    inode: u64
+    changed: i64
+    sign: u64
+    signs: u64
+    ends: u64
+    names: u64
+}
+
+/// The next block, or `.None` at the end. Whatever the file holds, all parts are inside the block.
+fn Reader.read_block(mut r: Reader, fd: std.os.Fd) -> Option<Block> needs { std.sys.Fs } fails { Broken } {
+    let left = r.bytes.len() - r.next
+    if left < HEAD || left < std.bytes.load_u32_le(r.bytes, r.next + 8).to_u64() {
+        r.at += r.next
+        r.bytes.consume(r.next)
+        r.next = 0
+        r.bytes.reserve(BUFFER - r.bytes.len())
+        while r.bytes.len() < BUFFER && r.at + r.bytes.len() < r.end {
+            let from = r.at + r.bytes.len()
+            let n = std.sys.Fs.read_at(fd, from, std.num.min(BUFFER - r.bytes.len(), r.end - from), mut r.bytes) ?? 0
+            if n == 0 {
+                fail Broken {}
+            }
+        }
+        left = r.bytes.len()
+        if left == 0 {
+            return .None
+        }
+        if left < HEAD {
+            fail Broken {}
+        }
+    }
+    let b: [u8] = r.bytes
+    let from = r.next
+    let size = std.bytes.load_u32_le(b, from + 8).to_u64()
+    let count = std.bytes.load_u32_le(b, from + 12).to_u64()
+    let path = std.bytes.load_u16_le(b, from + 16).to_u64()
+    if size > left || size < HEAD + path + count * 12 {
+        fail Broken {}
+    }
+    r.next += size
+    let signs = from + HEAD + path
+    .Some(Block {
+        from
+        size
+        count
+        path
+        depth: std.bytes.load_u16_le(b, from + 18).to_u64()
+        more: std.bytes.load_u32_le(b, from + 20) != 0
+        inode: std.bytes.load_u64_le(b, from + 24)
+        changed: std.bytes.load_i64_le(b, from + 32)
+        sign: std.bytes.load_u64_le(b, from + 40)
+        signs
+        ends: signs + count * 8
+        names: signs + count * 12
+    })
+}
+
+/// Where the name of entry `i` starts, where it ends in lower case, and where it ends as it is.
+@inline
+fn Block.span(k: Block, b: [u8], i: u64) -> (u64, u64, u64) fails { Broken } {
+    let at = k.ends + i * 4
+    let from = if i == 0 { 0 } else { std.bytes.load_u16_le(b, at - 2).to_u64() }
+    let low = std.bytes.load_u16_le(b, at).to_u64()
+    let end = std.bytes.load_u16_le(b, at + 2).to_u64()
+    if from >= low || low > end || k.names + end > k.from + k.size {
+        fail Broken {}
+    }
+    (k.names + from, k.names + low, k.names + end)
+}
+
+/// The name of an entry as it is on disk.
+fn Block.spelling(k: Block, b: [u8], i: u64) -> str fails { Broken } {
+    let (from, low, end) = k.span(b, i)?
+    text(if low == end { b[from..low] } else { b[low..end] })?
+}
+
+fn Block.folder(k: Block, b: [u8]) -> str fails { Broken } {
+    text(b[k.from + HEAD..k.signs])?
+}
+
+priv fn text(raw: [u8]) -> str fails { Broken } {
+    std.text.from_utf8_slice(raw) ?? fail Broken {}
+}
+
+/// The home folder: absolute, without a slash at its end. Empty if there is none.
+priv fn home_dir() -> str needs { std.sys.Env } {
+    let h = std.sys.Env.var("HOME") ?? return ""
+    if !h.starts_with("/") || h.contains("\0") { "" } else { std.path.normalize(h) }
+}
+
+priv fn index_file() -> str needs { std.sys.Env } fails { cae.Failed } {
+    "${cae.file.folder("XDG_CACHE_HOME", ".cache")?}/files"
+}
+
+/// No index, a damaged one, or one older than ten minutes. `now` is seconds since 1970.
+pub fn stale(now: u64) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = index_file() ?? return false
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return true
+    defer std.sys.Fs.close_quiet(move fd)
+    let foot = try read_foot(fd, home_dir())
+    if foot is .Ok(f) { (now.to_i64() - f.written).abs() > 600 } else { true }
+}

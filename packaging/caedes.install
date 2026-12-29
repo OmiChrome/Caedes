@@ -1,0 +1,7 @@
+post_install() {
+  echo "Open Caedes from the application menu, or with: caedes toggle"
+  echo "To start it at login: systemctl --user enable --now caedes.service"
+}
+post_upgrade() {
+  echo "Restart Caedes to use the new version: systemctl --user try-restart caedes.service"
+}

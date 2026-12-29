@@ -1,0 +1,113 @@
+/// Folders whose changes matter while Caedes runs. The kernel tells us; nothing polls.
+namespace cae.app
+
+/// What may have changed on disk.
+@derive(Copy, Eq)
+pub struct Changed {
+    pub settings: bool = false
+    pub themes: bool = false
+    pub apps: bool = false
+}
+
+pub const ALL: Changed = Changed { settings: true, themes: true, apps: true }
+
+pub fn Changed.any(c: Changed) -> bool {
+    c != Changed {}
+}
+
+pub fn Changed.add(mut c: Changed, more: Changed) {
+    c.settings = c.settings || more.settings
+    c.themes = c.themes || more.themes
+    c.apps = c.apps || more.apps
+}
+
+pub struct Watch {
+    pub fd: i32
+    /// Each watched folder's number, what it holds, and the one name in it that counts, or empty.
+    on: Vec<(i32, Changed, str)> = []
+}
+
+pub fn Watch.open() -> Watch needs { cae.shell.Sys } {
+    Watch { fd: cae.shell.Sys.watch_open() }
+}
+
+/// Watch every folder that exists now. Again after each change, since a folder may be new.
+pub fn Watch.look(mut w: Watch) needs { cae.shell.Sys, std.sys.Fs, std.sys.Env } {
+    let before = std.mem.replace(mut w.on, [])
+    let at = cae.config.path() ?? ""
+    if !at.is_empty() {
+        // Made here, so that a settings file written by hand later is noticed.
+        std.sys.Fs.make_dir_all(std.path.parent(at) ?? "/") ?? ()
+        // The file itself may be a link to one in another folder.
+        for file in [at.clone(), std.sys.Fs.resolve(at) ?? at.clone()] {
+            w.add(std.path.parent(file) ?? "/", Changed { settings: true }, std.path.file_name(file) ?? "")
+        }
+    }
+    for dir in cae.theme.folders() {
+        w.add_nearest(dir, Changed { themes: true })
+    }
+    for dir in cae.apps.folders() {
+        w.add(dir, Changed { apps: true }, "")
+    }
+    for dir in cae.apps.roots() {
+        w.add_nearest(dir, Changed { apps: true })
+    }
+    for (id, _, _) in before {
+        if !w.on.any({ x => x.0 == id }) {
+            cae.shell.Sys.watch_drop(w.fd, id)
+        }
+    }
+}
+
+priv fn Watch.add(mut w: Watch, dir: str, what: Changed, file: str) needs { cae.shell.Sys } {
+    let id = cae.shell.Sys.watch_add(w.fd, dir)
+    if id >= 0 {
+        w.on.push((id, what, file.clone()))
+    }
+}
+
+/// Wait for a folder that is not there yet in the nearest one that is.
+priv fn Watch.add_nearest(mut w: Watch, dir: str, what: Changed) needs { cae.shell.Sys, std.sys.Fs } {
+    let at = dir.clone()
+    let name = ""
+    while at.len() > 1 && !(std.sys.Fs.exists(at) ?? true) {
+        name = std.path.file_name(at) ?? ""
+        at = std.path.parent(at) ?? "/"
+    }
+    w.add(at, what, name)
+}
+
+/// Take what the kernel has to tell.
+pub fn Watch.take(w: Watch) -> Changed needs { cae.shell.Sys } {
+    let buf: Vec<u8> = std.Vec.filled(4096, 0u8)
+    let n = cae.shell.Sys.watch_take(w.fd, mut buf)
+    w.sort_out(std.text.from_utf8_slice(buf[0..n]) ?? "* \n")
+}
+
+/// `text` has a line `NUMBER NAME` per change, or `* ` when anything may have changed. Without a name
+/// the folder itself has gone.
+pub fn Watch.sort_out(w: Watch, text: str) -> Changed {
+    let c = Changed {}
+    for line in text.split("\n") {
+        if line == "* " { return ALL }
+        let cut = line.find(" ") ?? continue
+        let id = std.text.parse_i64(line[0..cut]) ?? continue
+        let name = line[cut + 1..line.len()]
+        for (on, what, file) in w.on {
+            let counts = if name.is_empty() {
+                true
+            } else if !file.is_empty() {
+                name == file
+            } else if what.themes {
+                // Editors write swap and backup files next to the real one.
+                name.ends_with(".toml")
+            } else {
+                name.ends_with(".desktop") || !name.contains(".")
+            }
+            if counts && on.to_i64() == id {
+                c.add(what)
+            }
+        }
+    }
+    c
+}

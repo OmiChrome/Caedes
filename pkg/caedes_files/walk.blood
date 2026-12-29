@@ -1,0 +1,308 @@
+/// The worker: walks the home folder and writes a new index beside the old one. A folder whose inode and
+/// status change time are those in the old index is not read again; its entries are copied. The
+/// modification time would not do: `touch`, `tar` and `rsync` set it back. What to leave out
+/// follows src/file-indexer/src/filesystem-walker.cpp and entry-filter.cpp by the Vicinae contributors,
+/// GPL-3.0. Unlike the reference it leaves out hidden files and stays on the home folder's disk, so that
+/// no network folder can hold it up.
+namespace cae.files
+
+pub shareable extern service Calm {
+    fn calm(seconds: u32) = "cae_files_calm";
+}
+
+/// After this many seconds the worker ends, whatever it does.
+priv const PATIENCE: u32 = 600
+/// Bytes of paths of folders still to read. Folders past that are left out.
+priv const MOST_WAITING: u64 = 8 * 1024 * 1024
+/// A folder that changed this shortly before it was read may change again without a new time.
+priv const FRESH: i64 = 2000000000
+
+priv struct Walk {
+    /// The home folder with a slash at its end.
+    home: str
+    /// Folders of our own, whose changes must not count.
+    ours: Vec<str>
+    /// Folders changed after this are read again next time.
+    since: i64
+    device: u64 = 0
+    entries: u64 = 0
+    cut: bool = false
+    /// Folders read, and not copied from the old index.
+    read: u64 = 0
+    /// Paths from the home folder on; the next is the last.
+    waiting: Vec<str> = [""]
+    bytes_waiting: u64 = 0
+    /// The folder at hand, and the part of it that is not written yet.
+    path: str = ""
+    inode: u64 = 0
+    /// 0 if it has to be read again next time.
+    changed: i64 = 0
+    signs: std.bytes.Bytes = std.bytes.Bytes.new()
+    ends: std.bytes.Bytes = std.bytes.Bytes.new()
+    names: std.bytes.Bytes = std.bytes.Bytes.new()
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    blocks: u64 = 0
+    dents: std.bytes.Bytes = std.bytes.Bytes.new()
+    old: Reader = Reader { end: 0 }
+    /// Where the old index has a folder, by its inode, and when that had changed.
+    past: Map<u64, (u64, i64)> = Map.new()
+}
+
+/// Runs in the short-lived `caedes worker files`: puts a new index in place. Without changes the old one
+/// stays and only its time is new.
+pub fn worker() needs { Calm, std.os.Libc, std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    Calm.calm(PATIENCE)
+    let _ = scan(FRESH)?
+}
+
+/// Returns how many folders were read. `fresh`: nanoseconds before the start in which a change is not
+/// trusted to be the last one.
+priv fn scan(fresh: i64) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Env } fails { cae.Failed } {
+    let home = home_dir()
+    if home.is_empty() {
+        fail cae.Failed { what: "Files can't be searched, because HOME is not set" }
+    }
+    let ours: Vec<str> = [cae.file.base("XDG_CACHE_HOME", ".cache")?, cae.file.folder("XDG_DATA_HOME", ".local/share")?]
+    try { scan_into(home, "${ours[0]}/caedes", ours, fresh)? } catch {
+        std.sys.IoError { kind, .. } => fail cae.Failed { what: "The file index can't be saved: ${cae.file.reason(kind)}" }
+        Broken {} => fail cae.Failed { what: "The home folder can't be read" }
+    }
+}
+
+priv fn scan_into(home: str, dir: str, ours: Vec<str>, fresh: i64) -> u64 needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, Broken } {
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? "/")?
+    if !std.sys.Fs.exists(dir)? {
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+    }
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/files.lock"), .ReadWriteCreateNoFollow, 0o600)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let mine = try std.sys.Fs.lock(lock, .ExclusiveNonBlocking)
+    if mine is .Err(e) {
+        // Another worker is at it.
+        if e.kind is .WouldBlock { return 0 }
+        fail e.clone()
+    }
+    let (index, new) = ("$dir/files", "$dir/files.new")
+    // One left behind by a crash may have other rights or be a link.
+    let _ = try std.sys.Fs.remove(new)
+    let out = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(new), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move out)
+    // After the rename nothing has this name.
+    defer { let _ = try std.sys.Fs.remove(new) }
+    let since = std.sys.Fs.stat_fd(out)?.modified.ns.saturating_sub(fresh)
+    let w = Walk { home: if home == "/" { "/" } else { "$home/" }, ours: ours.clone(), since }
+    // Without an old index any file will do: it is not one, so nothing is looked up in it.
+    let old = std.sys.Fs.open(index, .ReadNonBlockNoFollow) ?? std.sys.Fs.open(new, .Read)?
+    defer std.sys.Fs.close_quiet(move old)
+    let was = load(mut w, old, home) ?? Foot {}
+    while w.entries < MOST {
+        let path = w.waiting.pop() ?? break
+        w.bytes_waiting -= path.len()
+        visit(mut w, out, old, move path)?
+    }
+    w.cut = w.cut || !w.waiting.is_empty()
+    std.sys.Fs.write_all(out, w.out)?
+    if was.blocks == w.blocks && was.cut == w.cut {
+        std.sys.Fs.set_times(index, .Omit, .Now)?
+        return w.read
+    }
+    std.sys.Fs.write_all(out, print_foot(home, w.blocks, w.cut))?
+    std.sys.Fs.rename(new, index)?
+    w.read
+}
+
+/// See which folders the old index has. Every byte must be as it was written, else none count.
+priv fn load(mut w: Walk, old: std.os.Fd, home: str) -> Foot needs { std.sys.Fs } fails { Broken } {
+    let foot = read_foot(old, home)?
+    let r = Reader { end: foot.size }
+    let past: Map<u64, (u64, i64)> = Map.new()
+    let more = false
+    while r.read_block(old)? is .Some(k) {
+        let block = r.bytes.view_range(k.from, k.from + k.size)
+        if std.hash.xxh64(block[8..block.len], 0) != std.bytes.load_u64_le(block, 0) {
+            fail Broken {}
+        }
+        if k.changed == 0 {
+            let _ = past.remove(k.inode)
+        } else if !more {
+            past.insert(k.inode, (r.at + k.from, k.changed))
+        }
+        more = k.more
+    }
+    w.past = move past
+    w.old = move r
+    foot
+}
+
+priv fn visit(mut w: Walk, out: std.os.Fd, old: std.os.Fd, move path: str) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError, Broken } {
+    let full = "${w.home}$path"
+    let top = path.is_empty()
+    if !top && (is_closed(path) || w.ours.contains(full)) {
+        return
+    }
+    let s = std.sys.Fs.lstat(full) ?? {
+        if top { fail Broken {} }
+        return
+    }
+    if s.kind != .Dir || !top && s.dev != w.device {
+        return
+    }
+    w.device = s.dev
+    w.path = move path
+    w.inode = s.inode
+    w.changed = if s.changed.ns >= w.since { 0 } else { std.num.max(s.changed.ns, 0) }
+    let known = w.past.get_cloned(s.inode)
+    if known is .Some((at, changed)) && changed == w.changed && changed != 0 {
+        copy(mut w, out, old, at)?
+    } else {
+        w.read += 1
+        if (try std.os.DirFd.open_dir_nofollow(full)) is .Ok(dir) {
+            defer std.os.DirFd.close_quiet(move dir)
+            read_dir(mut w, out, dir)?
+        } else if top {
+            fail Broken {}
+        } else {
+            w.changed = 0
+        }
+    }
+    emit(mut w, out, false)?
+}
+
+/// Take over the entries of the old index. It was checked before, so this only fails if the disk does.
+priv fn copy(mut w: Walk, out: std.os.Fd, old: std.os.Fd, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = std.mem.replace(mut w.old, Reader { end: 0 })
+    if at < r.at || at > r.at + r.bytes.len() {
+        r.bytes.clear()
+        r.at = at
+    }
+    r.next = at - r.at
+    try {
+        loop {
+            let k = r.read_block(old)? ?? fail Broken {}
+            for i in 0..k.count {
+                let (from, low, _) = k.span(r.bytes, i)?
+                let sign = std.bytes.load_u64_le(r.bytes, k.signs + i * 8)
+                note(mut w, out, sign, r.bytes.view_range(from, low), k.spelling(r.bytes, i)?)?
+            }
+            if !k.more {
+                break
+            }
+        }
+    } catch {
+        Broken {} => fail std.sys.IoError { path: "", kind: .UnexpectedEof }
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    w.old = move r
+}
+
+priv fn read_dir(mut w: Walk, out: std.os.Fd, dir: std.os.DirFd) needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if is_tagged(dir) {
+        return
+    }
+    let cur = std.os.DirCursor.new()
+    loop {
+        let next = try cur.next(dir, mut w.dents, BLOCK / 2)
+        let d = match next {
+            .Ok(.Some(d)) => d
+            .Ok(.None) => return
+            .Err(_) => {
+                w.changed = 0
+                return
+            }
+        }
+        // What is not UTF-8 could be neither shown nor opened.
+        let name = std.text.from_utf8_slice(w.dents.view_range(d.name_off, d.name_off + d.name_len)) ?? continue
+        if is_left_out(name) {
+            continue
+        }
+        let kind = d.dtype
+        // Some file systems leave the kind out.
+        if kind == 0 && (try std.sys.Fs.lstat("${w.home}${w.path}/$name")) is .Ok(s) {
+            kind = if s.kind == .Dir { 4 } else if s.kind == .File { 8 } else { 0 }
+        }
+        // Folders and files. Links lead to what is listed elsewhere, or in circles.
+        if kind == 4 || kind == 8 {
+            let low = lowered(name)
+            if low.is_empty() {
+                // Nothing but accents: there must be something to compare.
+                low.push("?")
+            }
+            note(mut w, out, sign_of(low) | kind_of(name, kind == 4), low, name)?
+        }
+    }
+}
+
+/// Whether programs marked this folder as a cache: <https://bford.info/cachedir/>.
+priv fn is_tagged(dir: std.os.DirFd) -> bool needs { std.os.Libc } {
+    let sign = "Signature: 8a477f597d28d172789f06886806bc55"
+    let got: Vec<u8> = std.Vec.filled(sign.len(), 0u8)
+    let fd = dir.open_at_bytes("CACHEDIR.TAG", std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC | std.os.o_nofollow(), 0) ?? return false
+    let n = fd.pread(mut got, 0) ?? 0
+    std.os.close_quiet(move fd)
+    n == sign.len() && got == std.bytes.of_str(sign)
+}
+
+/// One more entry of the folder at hand. If it is a folder, it waits to be read.
+priv fn note(mut w: Walk, out: std.os.Fd, sign: u64, low: [u8], name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.entries == MOST {
+        w.cut = true
+        w.changed = 0
+        return
+    }
+    // Longer paths can't be opened. Where the folder is moved to there may be room.
+    if w.home.len() + w.path.len() + 1 + name.len() > LONGEST {
+        w.changed = 0
+        return
+    }
+    let other = low != std.bytes.of_str(name)
+    let more = 12 + low.len + if other { name.len() } else { 0 }
+    if HEAD + w.path.len() + w.signs.len() + w.ends.len() + w.names.len() + more > BLOCK {
+        emit(mut w, out, true)?
+    }
+    w.entries += 1
+    w.signs.push_u64_le(sign)
+    w.names.push_bytes(low)
+    w.ends.push_u16_le(w.names.len().to_u16())
+    if other {
+        w.names.push_str(name)
+    }
+    w.ends.push_u16_le(w.names.len().to_u16())
+    if sign & KIND == FOLDER {
+        if w.bytes_waiting + w.waiting.len() * 24 < MOST_WAITING {
+            let path = if w.path.is_empty() { name.clone() } else { "${w.path}/$name" }
+            w.bytes_waiting += path.len()
+            w.waiting.push(move path)
+        } else {
+            w.cut = true
+        }
+    }
+}
+
+/// Write what there is of the folder at hand.
+priv fn emit(mut w: Walk, out: std.os.Fd, more: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = w.out.len()
+    let own = std.bytes.of_str(lowered(base(w.path)))
+    w.out.push_u64_le(0)
+    w.out.push_u32_le((HEAD + w.path.len() + w.signs.len() + w.ends.len() + w.names.len()).to_u32())
+    w.out.push_u32_le((w.signs.len() / 8).to_u32())
+    w.out.push_u16_le(w.path.len().to_u16())
+    w.out.push_u16_le(if w.path.is_empty() { 0 } else { w.path.split("/").len().to_u16() })
+    w.out.push_u32_le(if more { 1 } else { 0 })
+    w.out.push_u64_le(w.inode)
+    w.out.push_u64_le(w.changed.to_u64())
+    w.out.push_u64_le(sign_of(own))
+    w.out.push_str(w.path)
+    w.out.push_bytes(w.signs)
+    w.out.push_bytes(w.ends)
+    w.out.push_bytes(w.names)
+    let hash = std.hash.xxh64(w.out.view_range(at + 8, w.out.len()), 0)
+    w.out.put_u64_le(at, hash)
+    w.blocks = std.hash.xxh64(w.out.view_range(at, at + 8), w.blocks)
+    w.signs.clear()
+    w.ends.clear()
+    w.names.clear()
+    if w.out.len() > BLOCK {
+        std.sys.Fs.write_all(out, w.out)?
+        w.out.clear()
+    }
+}

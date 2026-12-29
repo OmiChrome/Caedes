@@ -1,0 +1,151 @@
+/// Shut down, restart, log out, lock and suspend.
+///
+/// The first three go through Plasma, which asks every application to close and stops if one refuses.
+/// logind's own PowerOff and Reboot skip that, so they are never called.
+namespace cae.power
+
+/// Tags of requests: this plus the place in `ALL`.
+priv const ASKED: u32 = 300
+/// How long logind may wait for the user to type a password.
+priv const PASSWORD_MS: i32 = 120000
+
+priv struct Action {
+    op: cae.PowerOp
+    title: str
+    icon: str
+    keywords: str
+    /// What to ask first, or empty.
+    question: str
+    /// As in `Can't lock the screen`.
+    what: str
+    /// The call that carries it out. Only ever sent after the user confirmed it.
+    call: str
+}
+
+priv const ALL: [Action; 5] = [
+    Action {
+        op: .Suspend
+        title: "Suspend"
+        icon: "moon"
+        keywords: "sleep standby"
+        question: ""
+        what: "suspend"
+        call: "org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager Suspend b"
+    }
+    Action {
+        op: .Lock
+        title: "Lock screen"
+        icon: "lock"
+        keywords: "session"
+        question: ""
+        what: "lock the screen"
+        call: "org.freedesktop.ScreenSaver /ScreenSaver org.freedesktop.ScreenSaver Lock"
+    }
+    Action {
+        op: .ShutDown
+        title: "Shut down"
+        icon: "power"
+        keywords: "shutdown power off turn off halt"
+        question: "Shut down this computer?"
+        what: "shut down"
+        call: "org.kde.Shutdown /Shutdown org.kde.Shutdown logoutAndShutdown"
+    }
+    Action {
+        op: .Reboot
+        title: "Restart"
+        icon: "restart"
+        keywords: "reboot"
+        question: "Restart this computer?"
+        what: "restart"
+        call: "org.kde.Shutdown /Shutdown org.kde.Shutdown logoutAndReboot"
+    }
+    Action {
+        op: .LogOut
+        title: "Log out"
+        icon: "logout"
+        keywords: "logout sign out leave session"
+        question: "Log out?"
+        what: "log out"
+        call: "org.kde.Shutdown /Shutdown org.kde.Shutdown logout"
+    }
+]
+
+priv fn Action.id(a: Action) -> str { "power:${a.op.name()}" }
+
+pub fn entries() -> Vec<cae.Entry> {
+    [
+        cae.Entry {
+            id: a.id()
+            title: a.title.clone()
+            subtitle: if a.question.is_empty() { "" } else { "Asks first" }
+            icon: .Line(a.icon.clone())
+            kind: "Command"
+            keywords: a.keywords.clone()
+        } for a in ALL
+    ]
+}
+
+pub fn op(id: str) -> Option<cae.PowerOp> {
+    for a in ALL {
+        if a.id() == id {
+            return .Some(a.op)
+        }
+    }
+    .None
+}
+
+/// The one action of each entry. Those that close applications carry the question to ask first.
+pub fn actions(id: str) -> Vec<cae.Action> {
+    let out: Vec<cae.Action> = []
+    for a in ALL {
+        if a.id() == id {
+            let action = cae.Action { id: "run", title: a.title.clone() }
+            if !a.question.is_empty() {
+                action.danger = true
+                action.confirm = .Some(cae.Confirm { title: a.question.clone(), body: "Open applications are asked to close, so you can still save your work.", ok: a.title.clone() })
+            }
+            out.push(action)
+        }
+    }
+    out
+}
+
+/// Asks at once and returns. What goes wrong later comes out of `handle`.
+pub layer Live: cae.Power needs { cae.bus.Raw } {
+    fn ask(op: cae.PowerOp) fails { cae.Failed } {
+        for i in 0..ALL.len() {
+            if ALL[i].op == op {
+                try { request(i)? } catch { cae.Failed { what } => fail failed(ALL[i], what) }
+            }
+        }
+    }
+}
+
+priv fn request(i: u64) needs { cae.bus.Raw } fails { cae.Failed } {
+    let t = ASKED + i.to_u32()
+    if ALL[i].op != .Suspend {
+        return cae.bus.Raw.send(cae.bus.SESSION, ALL[i].call, [], t, 0)?
+    }
+    // logind is on the system bus, which is open for this alone. `1`: it may ask for a password first.
+    cae.bus.Raw.open(cae.bus.SYSTEM)?
+    errdefer cae.bus.Raw.close(cae.bus.SYSTEM)
+    cae.bus.Raw.send(cae.bus.SYSTEM, ALL[i].call, ["1"], t, PASSWORD_MS)?
+}
+
+/// Takes in one message from the bus. `.Some` when a request made earlier did not work.
+pub fn handle(mut m: cae.bus.Message) -> Option<cae.Failed> needs { cae.bus.Raw } {
+    if m.kind != .Reply && m.kind != .Error || m.token < ASKED || m.token >= ASKED + ALL.len().to_u32() {
+        return .None
+    }
+    if m.bus == cae.bus.SYSTEM {
+        cae.bus.Raw.close(cae.bus.SYSTEM)
+    }
+    let a = ALL[(m.token - ASKED).to_u64()]
+    // Applications may be asking whether to save. That can take as long as it likes.
+    let waits = m.member == "org.freedesktop.DBus.Error.NoReply" && !a.question.is_empty()
+    if m.kind == .Reply || waits { .None } else { .Some(failed(a, cae.bus.reason(mut m))) }
+}
+
+priv fn failed(a: Action, why: str) -> cae.Failed {
+    cae.Failed { what: "Can't ${a.what}: $why" }
+}

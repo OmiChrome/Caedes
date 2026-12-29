@@ -1,0 +1,62 @@
+/// Files opened from Caedes, newest first: a line `SECONDS PATH` for each, with everything unusual in
+/// the path written as `%XX`. Only the user may read it.
+namespace cae.files
+
+priv const MOST_OPENED: u64 = 200
+/// Bytes of that file, and so of the list while it is in memory.
+priv const MOST_HISTORY: u64 = 256 * 1024
+
+priv fn history_file() -> str needs { std.sys.Env } fails { cae.Failed } {
+    "${cae.file.folder("XDG_DATA_HOME", ".local/share")?}/files"
+}
+
+/// The paths in it, skipping lines that can't be read.
+priv fn history() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    let path = history_file() ?? return out
+    let text = cae.file.read(path, "list of opened files", MOST_HISTORY) ?? return out
+    for line in text.lines() {
+        if out.len() < MOST_OPENED && opened_path(line) is .Some(path) {
+            out.push(path)
+        }
+    }
+    out
+}
+
+priv fn opened_path(line: str) -> Option<str> {
+    let space = line.find(" ") ?? return .None
+    let path = ""
+    std.enc.push_percent_decode(mut path, line[space + 1..line.len()]) ?? return .None
+    if is_path(path) { .Some(path) } else { .None }
+}
+
+priv fn is_path(path: str) -> bool {
+    path.starts_with("/") && path.len() <= LONGEST && !path.contains("\0")
+}
+
+priv fn escaped(path: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, path, .Path)
+    out
+}
+
+/// Remember that this file or folder was opened. One on another disk than the home folder is not: it may
+/// be a network folder, and looking at one that is offline would hold up the panel.
+priv fn opened(path: str, now: u64) needs { std.sys.Fs, std.sys.Env } fails { cae.Failed, std.sys.IoError } {
+    let disk = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.dev
+    if disk != std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(home_dir()))?.dev {
+        return
+    }
+    let new = "$now ${escaped(path)}"
+    cae.file.change(history_file()?, "list of opened files", MOST_HISTORY) { old =>
+        let out = "$new\n"
+        let count: u64 = 1
+        for line in old.lines() {
+            if opened_path(line) is .Some(p) && p != path && count < MOST_OPENED && out.len() + line.len() < MOST_HISTORY {
+                out.push("$line\n")
+                count += 1
+            }
+        }
+        out
+    }?
+}

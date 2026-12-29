@@ -1,0 +1,19 @@
+namespace cae.shell
+
+test "keys have the names printed on them" {
+    assert key_name(0xff0d, 0) == "Enter" && key_name(0xffbe, 0) == "F1" && key_name(0xffe1, 0) == ""
+    // The Latin letter of the same key on another layout.
+    assert key_name(98, 98) == "B" && key_name(0x6c2, 98) == "B"
+}
+
+test "held modifiers type nothing" {
+    let r = RawEvent { kind: 1, mods: 1, sym: 98, latin: 98, text: [98, 0, 0, 0, 0, 0, 0, 0] }
+    assert translate(r) == .Some(cae.Event.Key { key: "B", text: "", mods: cae.Mods { ctrl: true }, held: false })
+    assert translate(RawEvent { mods: 16, ..r }) == .Some(cae.Event.Key { key: "B", text: "b", mods: cae.Mods {}, held: true })
+}
+
+test "damage covers every row that differs from the frame on screen" {
+    assert changed([1, 2, 3, 4], [1, 9, 3, 8], 30) == (8, 30)
+    assert changed([1, 2], [1, 2], 16) == (0, 0)
+    assert changed([5, 2], [1, 2], 16) == (0, 8)
+}

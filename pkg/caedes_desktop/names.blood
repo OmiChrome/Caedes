@@ -1,0 +1,136 @@
+/// Shortcut names such as `Meta+Space`, and the key codes Qt gives them.
+namespace cae.keys
+
+priv const KEY: i32 = 0x01ffffff
+priv const SHIFT: i32 = 0x02000000
+priv const CTRL: i32 = 0x04000000
+priv const ALT: i32 = 0x08000000
+priv const META: i32 = 0x10000000
+
+/// Special keys: Qt's code of the first one, and the names the panel gives to it and those that follow.
+priv const SPECIAL: [(i32, str); 14] = [
+    (0x20, "Space")
+    (0x01000000, "Esc Tab ? Backspace Enter KeypadEnter Insert Delete Pause Print")
+    (0x01000010, "Home End Left Up Right Down PageUp PageDown")
+    (0x01000024, "CapsLock NumLock ScrollLock")
+    (0x01000030, "F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 F11 F12 F13 F14 F15 F16 F17 F18 F19 F20 F21 F22 F23 F24 F25 F26 F27 F28 F29 F30 F31 F32 F33 F34 F35")
+    (0x01000055, "Menu")
+    (0x01000058, "Help")
+    (0x01000061, "Back Forward ? Refresh")
+    (0x01000070, "VolumeDown VolumeMute VolumeUp")
+    (0x01000080, "MediaPlay MediaStop MediaPrevious MediaNext")
+    (0x01000090, "HomePage Favorites Search")
+    (0x010000a0, "Mail")
+    (0x010000cb, "Calculator")
+    (0x01000110, "TouchpadToggle")
+]
+
+/// Names that Qt and people use for some of them.
+priv const OTHER: [(str, str); 7] = [
+    ("ESCAPE", "ESC")
+    ("RETURN", "ENTER")
+    ("INS", "INSERT")
+    ("DEL", "DELETE")
+    ("PRINTSCREEN", "PRINT")
+    ("PGUP", "PAGEUP")
+    ("PGDOWN", "PAGEDOWN")
+]
+
+/// The Qt code of one key with its modifiers, or `.None` for an unknown name. Capitals do not matter.
+pub fn key_code(shortcut: str) -> Option<i32> {
+    let mods: i32 = 0
+    let rest = shortcut.trim().clone()
+    loop {
+        // The search starts at 1 so that the key `+` itself is found in `Ctrl++`.
+        let at = rest.find_from("+", if rest.len() > 1 { 1 } else { rest.len() }) catch { std.NotFound { .. } => { break } }
+        let bit = match std.text.ascii_upper_str(rest[0..at].trim()) {
+            "META" | "SUPER" | "WIN" => META
+            "CTRL" | "CONTROL" => CTRL
+            "ALT" => ALT
+            "SHIFT" => SHIFT
+            _ => { return .None }
+        }
+        if mods & bit != 0 {
+            return .None
+        }
+        mods |= bit
+        rest = rest[at + 1..rest.len()].trim().clone()
+    }
+    let key = plain_code(rest)
+    if key == 0 { .None } else { .Some(mods | key) }
+}
+
+/// 0 when the name is unknown.
+priv fn plain_code(name: str) -> i32 {
+    if name.is_empty() {
+        return 0
+    }
+    let first = std.text.decode_char(name, 0)
+    if first.len == name.len() {
+        let c = std.text.upper_char(first.c).to_i32()
+        return if c > 0x20 && (c < 0x7f || c > 0xa0) { c } else { 0 }
+    }
+    let up = std.text.ascii_upper_str(name)
+    for (theirs, ours) in OTHER {
+        if up == theirs {
+            up = ours.clone()
+        }
+    }
+    for (base, names) in SPECIAL {
+        if std.text.ascii_upper_str(names).split(" ").find_index({ n => n == up }) is .Some(i) {
+            return base + i.to_i32()
+        }
+    }
+    if up.starts_with("0X") && up.len() <= 9 {
+        let n: i32 = 0
+        for i in 2..up.len() {
+            let .Some(d) = std.enc.hex_nibble(up.byte(i)) else { return 0 }
+            n = n * 16 + d.to_i32()
+        }
+        return if n <= KEY { n } else { 0 }
+    }
+    0
+}
+
+/// The name `key_code` reads back. A key without a common name comes out as its number,
+/// so that a shortcut set in Plasma's settings is never lost. Empty for no key at all.
+pub fn key_name(code: i32) -> str {
+    let key = code & KEY
+    if code <= 0 || key == 0 {
+        return ""
+    }
+    let out = ""
+    for (bit, name) in [(META, "Meta+"), (CTRL, "Ctrl+"), (ALT, "Alt+"), (SHIFT, "Shift+")] {
+        if code & bit != 0 {
+            out.push(name)
+        }
+    }
+    out.push(plain_name(key))
+    out
+}
+
+priv fn plain_name(key: i32) -> str {
+    for (base, names) in SPECIAL {
+        let all = names.split(" ")
+        if key >= base && key < base + all.len().to_i32() && all[(key - base).to_u64()] != "?" {
+            return all[(key - base).to_u64()].clone()
+        }
+    }
+    let out = ""
+    if std.text.Char.check(key.to_u32()) is .Some(c) {
+        out.push_char(c)
+        if plain_code(out) == key {
+            return out
+        }
+    }
+    out = "0x"
+    std.text.push_hex_u64_upper(mut out, key.to_u64(), 1)
+    out
+}
+
+/// Whether this key can be taken from the whole desktop without breaking typing.
+priv fn usable(code: i32) -> bool {
+    let key = code & KEY
+    let types = key < 0x01000008 || (key >= 0x01000010 && key <= 0x01000026)
+    !types || code & (META | CTRL | ALT) != 0
+}

@@ -1,0 +1,152 @@
+/// The screen `Switch Windows`: one section for each virtual desktop, the current one first.
+/// Follows src/server/src/builtins/wm by the Vicinae contributors, GPL-3.0.
+namespace cae.windows
+
+pub struct Windows {
+    priv all: Vec<Window>
+    priv spaces: Vec<Space>
+    /// What a row shows, by the place in `all`.
+    priv entries: Vec<cae.Entry>
+}
+
+/// `apps` gives names and icons. Without `spaces`, all windows stand in one section.
+pub fn Windows.new(all: Vec<Window>, spaces: Vec<Space>, apps: Vec<cae.Entry>) -> Windows {
+    let ordered: Vec<Space> = []
+    for current in [true, false] {
+        for s in spaces {
+            if s.current == current {
+                ordered.push(s.clone())
+            }
+        }
+    }
+    Windows { entries: entries(all, apps), all: all.clone(), spaces: ordered }
+}
+
+/// Whether a window is on this desktop.
+priv fn on(w: Window, space: str) -> bool {
+    w.desktop.is_empty() || w.desktop.split(" ").contains(space)
+}
+
+/// The section a window stands in: the first of its desktops, so the current one if it is there too.
+/// One on a desktop that has gone since stands with the current one.
+priv fn section_of(c: Windows, w: Window) -> u64 {
+    c.spaces.find_index({ s => on(w, s.id) }) ?? 0
+}
+
+priv fn Windows.place(c: Windows, item: str) -> Option<u64> {
+    let uuid = std.text.strip_prefix(item, "win:") ?? return .None
+    c.all.find_index({ w => w.uuid == uuid })
+}
+
+/// The desktop a `space:ID` row leads to.
+priv fn Windows.space(c: Windows, item: str) -> Option<u64> {
+    let id = std.text.strip_prefix(item, "space:") ?? return .None
+    c.spaces.find_index({ s => s.id == id })
+}
+
+priv fn note(w: Window) -> str {
+    if w.active { "Active" } else if w.minimised { "Minimised" } else { "" }
+}
+
+pub impl cae.Command for Windows {
+    fn view(c: Windows, query: str) -> cae.View {
+        let sections: Vec<cae.Section> = [cae.Section { title: s.name.clone(), note: if s.current { "Current" } else { "" }, items: [] } for s in c.spaces]
+        if sections.is_empty() {
+            sections.push(cae.Section { title: "Open windows", items: [] })
+        }
+        let n: u64 = 0
+        let searching = !query.trim().is_empty()
+        if searching {
+            // Root search ranks and marks; the rows go to their desktops in that order.
+            for found in cae.search.root(c.entries, [], cae.Config {}, query, 0) {
+                for it in found.items {
+                    if c.place(it.id) is .Some(i) {
+                        sections[section_of(c, c.all[i])].items.push(cae.Item { kind: note(c.all[i]), ..it.clone() })
+                        n += 1
+                    }
+                }
+            }
+        } else {
+            n = c.all.len()
+            for i in 0..n {
+                let e: view cae.Entry = c.entries[i]
+                sections[section_of(c, c.all[i])].items.push(cae.Item { id: e.id.clone(), title: e.title.clone(), subtitle: e.subtitle.clone(), icon: e.icon.clone(), kind: note(c.all[i]) })
+            }
+        }
+        // Each other desktop ends with a row that leads there, so that an empty one can be reached too.
+        let rows = n
+        for i in 0..c.spaces.len() {
+            let s: view Space = c.spaces[i]
+            if !s.current && rows < cae.MAX_ITEMS && (!searching || s.name.lower().contains(query.trim().lower())) {
+                sections[i].items.push(cae.Item { id: "space:${s.id}", title: "Go to ${s.name}", icon: .Line("arrow"), kind: "Desktop" })
+                rows += 1
+            }
+        }
+        sections.retain({ s => !s.items.is_empty() })
+        cae.View {
+            status: if searching { count(rows, "result") } else { count(n, "window") }
+            placeholder: "Search open windows..."
+            sections
+            note: if rows > 0 { "" } else if searching { "No open window matches." } else { "No windows are open." }
+        }
+    }
+
+    fn actions(c: Windows, item: str) -> Vec<cae.Action> {
+        if c.space(item) is .Some(_) {
+            return [cae.Action { id: "go", title: "Switch to", icon: .Line("enter") }]
+        }
+        let .Some(i) = c.place(item) else { return [] }
+        let out: Vec<cae.Action> = [
+            cae.Action { id: "focus", title: "Switch to", icon: .Line("enter") }
+            cae.Action { id: "close", title: "Close", icon: .Line("cross"), keys: "Ctrl+D" }
+        ]
+        for s in c.spaces {
+            // One on several desktops can be moved to any of them alone.
+            if c.spaces.len() > 1 && c.all[i].desktop != s.id {
+                out.push(cae.Action { id: "send:${s.id}", title: "Move to ${s.name}", icon: .Line("windows") })
+            }
+        }
+        out
+    }
+
+    /// Everything here needs the compositor, so it goes through `perform`.
+    fn run(mut c: Windows, action: str, item: str, _query: str) -> cae.Effect {
+        if c.actions(item).find_index({ a => a.id == action }) is .Some(_) {
+            .Perform { action: action.clone(), item: item.clone(), value: "" }
+        } else {
+            .None
+        }
+    }
+}
+
+priv fn count(n: u64, what: str) -> str {
+    if n == 1 { "1 $what" } else { "$n ${what}s" }
+}
+
+/// Carries out what `run` returned.
+pub fn Windows.perform(mut w: Windows, action: str, item: str, _value: str) -> cae.Effect needs { Raw, cae.bus.Raw } fails { cae.Failed } {
+    if action == "go" && w.space(item) is .Some(i) {
+        go(w.spaces[i].id)?
+        return .Close
+    }
+    let .Some(i) = w.place(item) else { fail cae.Failed { what: reason(6) } }
+    let uuid = w.all[i].uuid.clone()
+    if action == "focus" {
+        Raw.act(uuid, FOCUS, "")?
+        return .Close
+    }
+    if action == "close" {
+        Raw.act(uuid, CLOSE, "")?
+        // The window goes a moment later. If its program asks something first, the next opening shows it again.
+        let _ = w.all.try_remove(i)
+        let _ = w.entries.try_remove(i)
+        return .Refresh
+    }
+    let space = std.text.strip_prefix(action, "send:") ?? ""
+    if w.spaces.find_index({ s => s.id == space }) is .None {
+        return .None
+    }
+    Raw.act(uuid, SEND, space)?
+    w.all[i].desktop = space
+    .Refresh
+}

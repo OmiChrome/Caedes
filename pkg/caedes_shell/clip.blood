@@ -1,0 +1,125 @@
+/// The clipboard, over `clip.c`: what we put there, and what other programs copy.
+namespace cae.shell
+
+pub shareable extern service Data {
+    fn put(format: [u8], text: [u8]) -> i32 = "cae_clip_put";
+    fn put_file(format: [u8], path: [u8]) -> i32 = "cae_clip_put_file";
+    fn own(mut out: [u8]) -> i64 = "cae_clip_own";
+    fn watch(on: i32) -> i32 = "cae_clip_watch";
+    fn offered(mut out: [u8]) -> u64 = "cae_clip_offered";
+    fn take(format: [u8], path: [u8], limit: u64) -> i32 = "cae_clip_take";
+    fn taken(mut bytes: u64) -> i32 = "cae_clip_taken";
+    fn fd() -> i32 = "cae_clip_fd";
+    fn due() -> i64 = "cae_clip_due";
+}
+
+/// Copies. What was copied stays on offer until another program copies something: a text in at most
+/// 1 MB of memory, a file as an open descriptor. A slow reader is served by a short-lived child.
+pub layer Copy: cae.Clip needs { Data } {
+    fn put_text(text: str) fails { cae.Failed } {
+        report(Data.put("text/plain;charset=utf-8", text))?
+    }
+    fn put_as(format: str, text: str) fails { cae.Failed } {
+        report(Data.put(format, text))?
+    }
+    fn put_file(format: str, path: str) fails { cae.Failed } {
+        report(Data.put_file(format, path))?
+    }
+    fn own(most: u64) -> str {
+        let out: Vec<u8> = std.Vec.filled(most, 0u8)
+        let n = std.num.max(Data.own(mut out), 0).to_u64()
+        let text = std.text.from_utf8_lossy(out[0..n])
+        // The end may fall inside a character.
+        while n == most && text.ends_with("\u{fffd}") {
+            text = text[0..text.len() - 3].clone()
+        }
+        text
+    }
+}
+
+priv fn report(code: i32) fails { cae.Failed } {
+    if code != 0 {
+        fail cae.Failed { what: match code {
+            1 => "no Wayland display"
+            2 => "the desktop does not let Caedes use the clipboard"
+            3 => "this text is too long to copy"
+            4 => "out of memory"
+            5 => "this kind of data can't be copied"
+            _ => "this file can't be read"
+        } }
+    }
+}
+
+/// How a read ended. `why` is a sentence for the log or the footer and never holds what was copied.
+@derive(Eq, Show)
+pub enum Taken {
+    Done { bytes: u64 }
+    Failed { why: str }
+}
+
+/// New copies of other programs, on the main Wayland connection. In each turn of its loop the app
+/// waits for `fd` as well, at most as long as `due` says, then asks `taken` and after it `offered`.
+pub service Watch {
+    /// Report new selections from now on, or stop. What is on the clipboard already is not reported.
+    /// Nothing is read before `take`. To be called again when the compositor came back.
+    fn watch(on: bool) fails { cae.Failed };
+    /// The next new selection: its formats. Our own copies and `x-kde-passwordManagerHint` never
+    /// appear here.
+    fn offered() -> Option<Vec<str>>;
+    /// Splice this format into a new 0600 file, at most `limit` bytes. Ends by itself: 2 s of
+    /// silence, 30 s in all. The same selection may be read again in another format.
+    fn take(format: str, path: str, limit: u64) fails { cae.Failed };
+    /// Move on with the running read. How the last `take` ended, once. A failed one leaves no file.
+    fn taken() -> Option<Taken>;
+    /// The descriptor that is ready when `taken` has something to do, or -1 while nothing is read.
+    fn fd() -> i32;
+    /// Nanoseconds until a running read must be looked at, or a negative number: no timer exists otherwise.
+    fn due() -> i64;
+}
+
+pub layer Watch.Live: Watch needs { Data } {
+    fn watch(on: bool) fails { cae.Failed } {
+        match Data.watch(if on { 1 } else { 0 }) {
+            0 => {}
+            1 => fail cae.Failed { what: "no Wayland display" }
+            _ => fail cae.Failed { what: "the desktop does not let Caedes see the clipboard" }
+        }
+    }
+    fn offered() -> Option<Vec<str>> {
+        // Asked at every turn of the loop: make no buffer when there is nothing to tell.
+        let none: Vec<u8> = []
+        let n = Data.offered(mut none)
+        if n == 0 { return .None }
+        let buf: Vec<u8> = std.Vec.filled(n, 0u8)
+        let _ = Data.offered(mut buf)
+        .Some(std.text.from_utf8_lossy(buf[0..n]).trim().split("\n"))
+    }
+    fn take(format: str, path: str, limit: u64) fails { cae.Failed } {
+        match Data.take(format, path, limit) {
+            0 => {}
+            1 => fail cae.Failed { what: "This copy is gone" }
+            2 => fail cae.Failed { what: "The clipboard folder can't be written" }
+            _ => fail cae.Failed { what: "Too many files are open" }
+        }
+    }
+    fn taken() -> Option<Taken> {
+        let bytes: u64 = 0
+        let code = Data.taken(mut bytes)
+        if code == 0 { .None } else { .Some(outcome(code, bytes)) }
+    }
+    fn fd() -> i32 { Data.fd() }
+    fn due() -> i64 { Data.due() }
+}
+
+/// The numbers are those of `clip.c`.
+priv fn outcome(code: i32, bytes: u64) -> Taken {
+    match code {
+        1 => .Done { bytes }
+        2 => .Failed { why: "The program that copied this did not answer" }
+        3 => .Failed { why: "The program that copied this was too slow" }
+        4 => .Failed { why: "This copy is too large to keep" }
+        5 => .Failed { why: "Something else was copied meanwhile" }
+        6 => .Failed { why: "This copy could not be written to the disk" }
+        _ => .Failed { why: "The desktop ended the connection" }
+    }
+}
