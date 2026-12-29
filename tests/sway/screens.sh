@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# A screen that is unplugged while the panel is open, and an opening with no screen at all.
+# A screen that is unplugged while the panel is open, an opening with no screen at all, and losing the focus.
 . "$(dirname "$0")/../kwin/lib.sh"
 mkdir -p "$XDG_CONFIG_HOME/caedes"; printf '[general]\nclose_on_click = false\n' >"$XDG_CONFIG_HOME/caedes/config.toml"
 start serve
@@ -12,4 +12,10 @@ expect shown 0
 swaymsg create_output >/dev/null; sleep 0.3
 "$bin" toggle; expect shown 1; "$bin" toggle; expect shown 0
 "$bin" quit; wait $pid
+
+# Another window that takes the focus closes the panel, as it does in KWin. A keyboard must exist for that.
+printf '[general]\nclose_on_click = true\n' >"$XDG_CONFIG_HOME/caedes/config.toml"
+wtype -s 8000 x & w=$!; start serve; sleep 0.3
+"$bin" show; expect shown 1; sleep 0.6; expect shown 1; out/test/window other >/dev/null & o=$!; expect shown 0
+"$bin" quit; wait $pid; kill $w $o 2>/dev/null || true
 echo "ok $name"

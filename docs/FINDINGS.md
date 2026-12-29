@@ -103,7 +103,7 @@ Official release in the same KWin, no network, no extensions, 25 December 2026.
 - Breeze icons take their colour from a stylesheet that only `!important` overrides, and Blood's own SVG package drew a third of them wrong.
 
 **Sway**
-- Sway 1.9, which Ubuntu 24.04 has, never gives the keyboard to a panel that asks for it on demand: one could open Caedes there and not type. If no keyboard comes within 150 ms, Caedes now asks for it exclusively. There a click elsewhere does not close the panel; Escape does.
+- Sway 1.9, which Ubuntu 24.04 has, never gives the keyboard to a panel that asks for it on demand: one could open Caedes there and not type. If no keyboard has come 150 ms after the panel went up, Caedes now asks for it exclusively, never in KWin. There a click elsewhere does not close the panel; Escape does.
 
 **AppImage**
 - Build it on Ubuntu 24.04. A build from Arch needs a newer glibc than other distributions have.
