@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <link.h>
 #include <malloc.h>
 #include <poll.h>
 #include <signal.h>
@@ -9,6 +10,7 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/pidfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -40,7 +42,24 @@ int32_t cae_utc_offset(void) {
   struct tm l;
   return localtime_r(&t, &l) ? (int32_t)l.tm_gmtoff : 0;
 }
-void cae_idle(void) { malloc_trim(0); }
+
+// Unmap the pages of code and constants that opening the panel touched. The kernel keeps them in its
+// file cache for as long as it likes, and brings each one back when it is needed.
+static int let_go(struct dl_phdr_info *i, size_t n, void *none) {
+  (void)n; (void)none;
+  uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+  for (int k = 0; k < i->dlpi_phnum; k++) {
+    const ElfW(Phdr) *h = &i->dlpi_phdr[k];
+    if (h->p_type != PT_LOAD || h->p_flags & PF_W) continue;
+    uintptr_t from = (i->dlpi_addr + h->p_vaddr) & ~(page - 1), to = (i->dlpi_addr + h->p_vaddr + h->p_memsz + page - 1) & ~(page - 1);
+    madvise((void *)from, to - from, MADV_DONTNEED);
+  }
+  return 0;
+}
+void cae_idle(void) {
+  malloc_trim(0);
+  dl_iterate_phdr(let_go, NULL);
+}
 
 // ---- the control socket
 

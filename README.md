@@ -8,11 +8,11 @@ Press **Meta+Space** and type. Caedes finds and starts applications, switches wi
 
 | Measured in a virtual machine, 200 applications | |
 |---|---|
-| Memory while hidden | 5.5 to 6.0 MB |
-| Memory while open | 10.3 to 10.8 MB; emoji 13.8 |
+| Memory while hidden | 2.9 to 3.0 MB |
+| Memory while open | 8.9 to 9.3 MB; emoji 12.5 |
 | CPU while idle | 0 |
-| From the command to the panel on screen, p95 | 10.2 ms |
-| Installed size | 1.5 MB |
+| From the command to the panel on screen, p95 | 9.0 ms |
+| Installed size | 1.3 MB |
 
 How each number was measured, and what it leaves out: [docs/FINDINGS.md](docs/FINDINGS.md).
 
@@ -76,9 +76,9 @@ These steps need a real desktop. **Save your work before step 7.**
 9. **Pasting.** Copy some texts and a picture. Open `clipboard` from a text editor, press Enter on one: it should appear there. The same in a terminal, and with an emoji.
 10. **Files and windows.** Find a file by three letters of its name. Switch to another window. Type `display`: System Settings should open.
 11. **Login.** Turn on "Start when I log in", log out and in, press the shortcut.
-12. **Memory.** With the panel closed, now and again in the evening. It should be near 6 MB both times:
+12. **Memory.** With the panel closed, now and again in the evening. It should be below 6 MB both times:
 ```sh
-awk '/^(Pss|SwapPss):/{s+=$2} END{print s/1024 " MB"}' /proc/$(pgrep -x caedes)/smaps_rollup
+awk '/^(Pss|SwapPss):/{s+=$2} END{print s/1000 " MB"}' /proc/$(pgrep -x caedes)/smaps_rollup
 ```
 If something goes wrong, `journalctl --user -u caedes.service -b` shows its messages. They never hold what you typed or copied.
 

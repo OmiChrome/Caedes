@@ -5,6 +5,7 @@
 #include <linux/input-event-codes.h>
 #include <poll.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/timerfd.h>
@@ -55,6 +56,7 @@ static struct {
   struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor;
   struct wl_buffer *dim_buf;  // made, not yet attached
   bool configured, dim_configured, focused, on_panel, held, closed, want_paint;
+  bool sway, insisted;  // insisted: Sway holds the keyboard for us, and moving it about is no reason to close
   bool entered;  // the keyboard is on one of our surfaces, also one that is being destroyed
   int32_t w, h;  // design units
   int32_t scale120;
@@ -148,7 +150,7 @@ static void kb_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surfa
 static void kb_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *f) {
   (void)d; (void)k; (void)s; (void)f;
   repeat_arm(false);
-  if (g.focused && g.root) push(LOST);
+  if (g.focused && g.root && !g.insisted) push(LOST);
   g.entered = g.focused = false;
 }
 static void kb_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t st) {
@@ -373,7 +375,7 @@ void cae_wl_grab(int32_t on) {
 
 void cae_wl_hide(void) {
   repeat_arm(false);
-  g.configured = g.dim_configured = g.focused = g.on_panel = g.closed = false;
+  g.configured = g.dim_configured = g.focused = g.on_panel = g.closed = g.insisted = false;
   if (!g.dpy) return;
   cae_wl_grab(0);
 #define DROP(field, destroy) if (g.field) { destroy(g.field); g.field = NULL; }
@@ -501,6 +503,7 @@ static void make_dim(uint32_t c) {
   wl_surface_commit(g.dim);
 }
 static void make_panel(void) {
+  g.sway = getenv("SWAYSOCK") != NULL;
   g.root = wl_compositor_create_surface(g.comp);
   g.panel = wl_compositor_create_surface(g.comp);
   g.sub = wl_subcompositor_get_subsurface(g.subcomp, g.panel, g.root);
@@ -619,7 +622,15 @@ int32_t cae_wl_wait(const int32_t *fds, size_t n, uint8_t *ready, size_t rn, int
   for (size_t i = 0; i < n; i++) p[i] = (struct pollfd){.fd = fds[i], .events = POLLIN};
   p[n] = (struct pollfd){.fd = g.dpy ? wl_display_get_fd(g.dpy) : -1, .events = POLLIN};
   p[n + 1] = (struct pollfd){.fd = g.repeat_fd, .events = POLLIN};
+  // Sway 1.9 and older never give the keyboard to a panel that only accepts it. If nothing came, insist, once.
+  bool ask = g.sway && g.configured && g.keyboard && !g.entered && !g.insisted;
+  if (ask && (timeout < 0 || timeout > 150)) timeout = 150;
   int rc = poll(p, (nfds_t)n + 2, g.head == g.tail ? timeout : 0);
+  if (ask && !rc && g.root_layer) {
+    g.insisted = true;
+    zwlr_layer_surface_v1_set_keyboard_interactivity(g.root_layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE);
+    wl_surface_commit(g.root);
+  }
   if (rc < 0 && errno != EINTR) return -1;
   if (g.dpy && !read_end(rc > 0 && p[n].revents)) return 0;
   if (g.closed) {

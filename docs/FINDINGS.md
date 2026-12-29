@@ -4,23 +4,22 @@ What was measured, learned and decided. Every number comes from a virtual machin
 
 ## Measurements
 
-"Before" is the first version, 25 December 2026, whose history was not kept. "After" is the program in this repository, 26 December 2026.
+29 December 2026, Blood 0.0.26, all by `tools/ci.sh`, which fails above the limits.
 
-| | Limit | Before | After | Command |
-|---|---|---|---|---|
-| Hidden, 200 applications | 12 MB | 6.35 to 6.64 MB | 5.48 to 5.95 MB | see (a) |
-| Open: root search | 20 MB | 11.38 MB | 10.77 MB | (a) |
-| Open: clipboard, files, windows, snippets, settings | 20 MB | 11.11 to 11.53 MB | 10.31 to 10.68 MB | (a) |
-| Open: emoji, the highest | 20 MB | 14.70 MB | 13.82 MB | (a) |
-| Growth over 2,000 cycles through every screen (two runs) | 0; fails above 1 MB | +0.063 and +0.125 MB | +0.083 and +0.160 MB | `tools/kwin.sh tools/soak.sh 2000 10` |
-| Growth over 5,000 cycles | the same | not measured | +0.174 MB | `tools/kwin.sh tools/soak.sh 5000 10` |
-| CPU over 10 s idle | 0 ticks | 0 | 0 | the same |
-| Request to panel on screen, p95 (two runs) | 20 ms | 10.5 and 10.9 ms | 10.2 and 9.8 ms | (b) |
-| Key to screen, p95 (two runs) | 16 ms | 4.0 and 4.2 ms | 3.7 and 3.5 ms | (b) |
-| Installed size | 5 MB | 2.14 MiB | 1.42 MiB | `tools/package.sh` |
-| Our code / tests, lines | 13,700 / 3,500 wanted | 25,732 / 10,591 | 18,122 / 3,476 | `tools/lines.sh` |
+| | Limit | Measured | Command |
+|---|---|---|---|
+| Hidden, just started, 200 applications / 8 | 6 MB | 2.9 / 2.2 MB | (a), `tools/mem.sh` |
+| Hidden after 2,000 cycles through every screen | 6 MB | 3.0 MB | (a) |
+| Open: every screen but emoji | 20 MB | 8.9 to 9.3 MB | (a) |
+| Open: emoji, the highest | 20 MB | 12.5 MB | (a) |
+| Growth from cycle 200 to cycle 2,000 | 0; fails above 1 MB | +0.15 MB | (a) |
+| CPU over 10 s idle | 0 ticks | 0 | (a) |
+| Request to panel on screen, p95 | 20 ms | 9.0 ms | (b) |
+| Key to screen, p95 | 16 ms | 3.5 ms | (b) |
+| Installed size | 10 MB | 1.23 MiB | `tools/package.sh` |
+| Our code / tests, lines | 19,000 / 3,900 | 18,140 / 3,520 | `tools/lines.sh` |
 
-(a) Each screen opened once in one run, with 200 applications, 2,000 files, 41 copies and two letters typed; `Pss + SwapPss` from `/proc/PID/smaps_rollup`. The same without the screens: `tools/mem.sh`. (b) `tools/kwin.sh --shell tools/sway-session.sh tools/latency.sh`. Old and new ran one after the other with nothing else running.
+(a) `tools/kwin.sh tools/soak.sh 2000 10`, with 200 applications, 500 files and 41 copies. (b) `tools/kwin.sh --shell tools/sway-session.sh tools/latency.sh`.
 
 Two parts by themselves, measured on 26 December with throwaway programs (old, then new):
 - Clipboard: filing a copy p50 0.30, 0.58 ms; opening the screen 0.49, 0.89 ms; search p95 1.69, 1.89 ms. Slower for a log that loses nothing when a write fails.
@@ -51,6 +50,7 @@ Official release in the same KWin, no network, no extensions, 25 December 2026.
 **Memory**
 - One process draws in software into shared memory. The same small panel took 170 MB with Blood's own `ui` package, 35 to 64 MB with Qt Quick, and 6 MB this way.
 - Hidden means empty: pixels, previews and lists are freed on hiding. Heavy work (scanning files, drawing icons, decoding pictures) runs in a child that ends. Every cache has a limit in bytes beside it.
+- On hiding, the pages of code and constants that opening touched are unmapped (`cae_idle`). Hidden memory after 2,000 cycles fell from 6.0 to 3.0 MB, and opening is as fast as before. What this gives back is file cache: the kernel keeps it while nobody needs the room, and could have taken it earlier only under pressure. The heap is about 0.6 MB either way.
 - Nothing wakes the program while hidden except a real event. A lost D-Bus is looked for after 2, 4, 8, 16 and 32 s, then only when the panel opens.
 - Icons and the file list are read with `pread`, not mapped: mapping 10 icons charged 0.7 MB, and a mapped file index its whole 15 MB.
 - Fontconfig runs in a child that sends back file names. In the process it left 0.4 MB more behind.
@@ -71,7 +71,7 @@ Official release in the same KWin, no network, no extensions, 25 December 2026.
 
 **Simplifying, 26 December 2026**
 - One TOML reader of 408 lines replaced a package of 14,700, and one matcher of 559 lines two others.
-- The goal was 13,700 lines of code. Reached: 18,122. Going on would have cost features. By area, reached and wanted: panel, drawing, core and app 6,842 of 5,000 (about 1,850 are C for Wayland, the clipboard and fonts); applications, search, settings and themes 4,382 of 2,700 (icon themes, System Settings pages, theme colours, spelling out other alphabets); desktop 2,000 of 2,000; clipboard and files 3,254 of 2,500 (no loss at failed writes, a damaged index); calculator, emoji and snippets 1,644 of 1,500. CI fails above 18,200 and 3,500 of tests.
+- The goal was 13,700 lines of code. Reached: 18,122. Going on would have cost features. By area, reached and wanted: panel, drawing, core and app 6,842 of 5,000 (about 1,850 are C for Wayland, the clipboard and fonts); applications, search, settings and themes 4,382 of 2,700 (icon themes, System Settings pages, theme colours, spelling out other alphabets); desktop 2,000 of 2,000; clipboard and files 3,254 of 2,500 (no loss at failed writes, a damaged index); calculator, emoji and snippets 1,644 of 1,500. CI fails above 19,000 and 3,900 of tests, the limits since 29 December.
 - The calculator lost dates, hexadecimal numbers, compound rates and time spans in words.
 - A clipboard history from an older build is not taken over.
 
@@ -89,6 +89,10 @@ Official release in the same KWin, no network, no extensions, 25 December 2026.
 - Its crypto and TLS are unaudited and not used here.
 - 2,000,000 mixed allocations stayed at 6.9 MB: the language itself does not grow.
 
+**Tests**
+- A waiting time that is also the assertion fails on a busy machine. `apps-start.sh` now lets the pretended systemd write down how long we waited for it, and waits up to 20 s for a program. Starved to 3 percent of a processor it passed before and after; with a program that takes 3 s to start, only the new one passes.
+- `tools/distros.sh` opens the AppImage on Ubuntu 24.04, Debian 13, Fedora and openSUSE Tumbleweed, in Sway, and types into it.
+
 **KDE Plasma 6**
 - Asking headless KWin for a screenshot crashes it. `tools/test/shot.py` reads the panel's own pixels instead.
 - KWin 6.7 and older offer the window list and fake input only to a program whose `.desktop` file names them and has an absolute `Exec`. 6.8 refuses only sandboxed programs.
@@ -98,13 +102,15 @@ Official release in the same KWin, no network, no extensions, 25 December 2026.
 - Password managers mark a copy with `x-kde-passwordManagerHint` among the format names, so it is known before anything is read.
 - Breeze icons take their colour from a stylesheet that only `!important` overrides, and Blood's own SVG package drew a third of them wrong.
 
+**Sway**
+- Sway 1.9, which Ubuntu 24.04 has, never gives the keyboard to a panel that asks for it on demand: one could open Caedes there and not type. If no keyboard comes within 150 ms, Caedes now asks for it exclusively. There a click elsewhere does not close the panel; Escape does.
+
 **AppImage**
 - Build it on Ubuntu 24.04. A build from Arch needs a newer glibc than other distributions have.
 - Eight libraries go inside (libpng, libsystemd and what that one needs). FreeType, HarfBuzz, Fontconfig, xkbcommon and Wayland come from the system, so fonts and the display behave as they do for other programs.
 - The program finds its libraries through its own rpath. `LD_LIBRARY_PATH` would be inherited by every application started from Caedes.
 
 ## Known problems
-- `tests/kwin/apps-start.sh` failed once with three tests side by side, and passed three times alone: its waiting times are too short on a busy machine.
 - The AppImage has no "Start when I log in", no menu entry and no shortcut yet. KWin 6.7 and older will not let it list windows or paste, because no `.desktop` file names it.
 - Files on another disk than the home folder are not found, and not remembered once opened: looking at a network folder that is offline would hold up the panel. A network folder mounted straight in the home folder still could.
 - `cfgbackup` does not find `config-backup`: letters left out and a dash skipped do not go together.

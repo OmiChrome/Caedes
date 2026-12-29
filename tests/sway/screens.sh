@@ -3,7 +3,6 @@
 . "$(dirname "$0")/../kwin/lib.sh"
 mkdir -p "$XDG_CONFIG_HOME/caedes"; printf '[general]\nclose_on_click = false\n' >"$XDG_CONFIG_HOME/caedes/config.toml"
 start serve
-export SWAYSOCK; SWAYSOCK=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name 'sway-ipc.*' | head -1)
 out() { swaymsg -t get_outputs -r | python3 -c 'import json, sys; print(*[o["name"] for o in json.load(sys.stdin)])'; }
 "$bin" show; expect shown 1
 swaymsg output "$(out)" unplug >/dev/null; expect shown 0

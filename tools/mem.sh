@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Total memory of an app: every process whose command name or path contains NAME.
 # Counts swapped-out memory too, because plain PSS looks tiny on a machine that is short of RAM.
+# MB are 1,000 kB of the kernel's.
 # Usage: tools/mem.sh NAME [IDLE_SECONDS]
 set -euo pipefail
 name=${1:?name}; secs=${2:-10}
@@ -22,6 +23,6 @@ for p in "${pids[@]}"; do
   [ -r "/proc/$p/smaps_rollup" ] || continue
   read -r pss swap < <(awk '/^Pss:/{a=$2}/^SwapPss:/{s=$2}END{print a+0,s+0}' "/proc/$p/smaps_rollup")
   t=$(( $(ticks "$p") - before[$p] )); sum=$((sum + pss + swap)); cpu=$((cpu + t))
-  awk -v a="$pss" -v s="$swap" -v t="$t" -v c="$(cat "/proc/$p/comm")" -v p="$p" 'BEGIN{printf "%-18s pid %-7s in RAM %6.1f MB  swapped %6.1f MB  CPU ticks %d\n",c,p,a/1024,s/1024,t}'
+  awk -v a="$pss" -v s="$swap" -v t="$t" -v c="$(cat "/proc/$p/comm")" -v p="$p" 'BEGIN{printf "%-18s pid %-7s in RAM %6.1f MB  swapped %6.1f MB  CPU ticks %d\n",c,p,a/1000,s/1000,t}'
 done
-awk -v s="$sum" -v c="$cpu" -v n="$secs" 'BEGIN{printf "total memory %.1f MB, %d CPU ticks in %ss\n",s/1024,c,n}'
+awk -v s="$sum" -v c="$cpu" -v n="$secs" 'BEGIN{printf "total memory %.1f MB, %d CPU ticks in %ss\n",s/1000,c,n}'

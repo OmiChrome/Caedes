@@ -5,7 +5,7 @@
 # in 5,000 cycles), starts programs, copies text and restarts KWin five times. In every tenth cycle another
 # program copies a text or, every hundredth, a picture, and one of the screens is opened, searched and left.
 # Fails if memory grows more than 1 MB between the 10% mark and the end, if descriptors leak,
-# or if the hidden program uses the CPU afterwards.
+# if it is above 6 MB hidden or 20 MB on any screen, or if the hidden program uses the CPU afterwards.
 APPS=${APPS:-200}
 . "$(dirname "$0")/../tests/kwin/lib.sh"
 cycles=${1:-5000}; idle=${2:-60}; step=$((cycles / 10)); extra=$((cycles / 500))
@@ -50,5 +50,11 @@ key meta+space; expect shown 1; key meta+space; expect shown 0; sleep 1
 t0=$(ticks); sleep "$idle"; t1=$(ticks); sample "idle"
 echo "idle for $idle s: $((t1 - t0)) CPU ticks"
 [ "$t0" = "$t1" ] || fail "uses the CPU while hidden"
+[ "$mem" -le 6000 ] || fail "$mem kB while hidden"
+for s in home "${screens[@]}"; do
+  if [ "$s" = home ]; then "$bin" show; else "$bin" "$s"; fi; expect shown 1; typed no; sleep 0.3; sample "$s open"
+  [ "$mem" -le 20000 ] || fail "$mem kB with $s open"
+  "$bin" hide
+done
 "$bin" quit; wait "$pid"
 echo "ok soak"
