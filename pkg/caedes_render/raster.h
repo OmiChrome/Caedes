@@ -3,7 +3,7 @@
 #include <stdint.h>
 
 // Keep in step with `cae.OP_*` and `cae.Op` in pkg/caedes_core/frame.blood.
-enum { OP_FILL = 1, OP_STROKE, OP_TEXT, OP_PATH, OP_IMAGE, OP_CLIP };
+enum { OP_FILL = 1, OP_STROKE, OP_TEXT, OP_PATH, OP_IMAGE, OP_CLIP, OP_SHINE, OP_POOL };
 struct op {
   uint32_t kind;
   int32_t x, y, w, h, a, b;

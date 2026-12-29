@@ -53,22 +53,40 @@ test "every way to write a colour" {
     let t = parse("dusk", DUSK)?
     let c = t.colors
     assert t.id == "dusk" && t.name == "Dusk" && t.dark
-    assert c.background == 0xff101820 && c.text == 0xffe0e8f0
-    assert c.footer == 0xff0a1016
+    assert c.background == 0xcc101820 && c.text == 0xffe0e8f0
+    assert c.footer == 0xe60a1016
     // 60 percent of e0e8f0 over 101820.
     assert c.muted == 0xff8d959d
     // Half red over the background.
     assert c.selection == 0xff880c10
     assert c.on_selection == c.text
     // 804080 at 150 percent.
-    assert c.accent_edge == 0xffc060c0
+    assert c.mark == 0xffc060c0
     // A reference to darker = 100 halves the brightness.
-    assert c.surface_border == 0xff1a222b
+    assert c.outline == 0xff1a222b
     assert c.border == 0xff384b5e
     // A reference to nothing is as good as no colour.
     let red = parse("red", DUSK.replace("red = \"colors.core.nothing\"", ""))?
     assert c.danger == red.colors.danger && c.danger != c.text
     assert t.metrics == (cae.Metrics {})
+}
+
+test "text can be read over a white and a black window, with every glass" {
+    for t in [cae.Theme {}, light(), parse("dusk", DUSK)?, parse("dawn", DAWN)?] {
+        for glass in [cae.Glass.Off, .Subtle, .Clear] {
+            let c = on_glass(t, glass).colors
+            assert worst(c) >= TEXT
+            // Ours show as much as the design says, but for the light one on Clear: danger over a black window needs 79 percent.
+            if built_in(t.id) is .Some(_) {
+                assert c.background >> 24 == match glass { .Off => 255u32, .Subtle => 0xccu32, .Clear => if t.dark { 0xc2u32 } else { 0xc9u32 } }
+            }
+        }
+    }
+    // One that can't be read through gets less glass, and keeps its colours.
+    let faint = light()
+    faint.colors.text = 0xff777777
+    let c = on_glass(faint, .Clear).colors
+    assert c.background >> 24 > 0xc2 && c.text == 0xff777777
 }
 
 test "files that make no sense are refused by name" {
@@ -117,7 +135,7 @@ test "folders, parents and links to other places" {
         assert load("dusk")?.name == "Dusk"
         assert load("caedes")?.dark
         let child = load("child")?
-        assert child.colors.background == 0xff101820 && child.colors.accent_edge == 0xff00ffff
+        assert child.colors.background == 0xcc101820 && child.colors.mark == 0xff00ffff
         assert load("loop")?.name == "Loop"
         for id in ["../../../secret", "/home/user/secret", "", ".", "dusk.toml", "broken", "a\u{0}b", std.text.repeat("x", 5000)] {
             assert (try load(id)).is_err()

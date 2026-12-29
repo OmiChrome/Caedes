@@ -24,6 +24,7 @@ A screen returns a `View`, takes a key, and answers with an `Effect`; only `pkg/
 - `tools/kwin.sh --shell tools/protocols.sh` once in a new checkout, then `blood check`, `blood lint`, `blood test`
 - `tools/kwin.sh --shell blood build cae.app.main --release --opt z --lto full -o out/caedes`, then `tools/kwin.sh tests/kwin/NAME.sh`
 - `tools/mem.sh NAME` for memory and idle CPU, `tools/latency.sh` for times, `tools/soak.sh` for growth, `tools/lines.sh` for size
+- `CAEDES_SCALE=1 tools/kwin.sh tools/pictures.sh` takes a picture of every screen. After a change of the look, put them beside `docs/design/` at the same size
 - `tools/ci.sh` is the full gate. It must pass before any push
 
 - `tools/setup.sh` prepares a throwaway machine. On a person's own computer ask first: it installs system packages and replaces `/opt/blood` and `/opt/ref`
@@ -51,6 +52,6 @@ Everything is native. Code that touches the system stays in `caedes_shell`, `cae
 Always use the newest release: `tools/setup.sh` installs it. Never pin a version. When an upgrade breaks something, mend our code and write in FINDINGS what changed. Before writing something general, look with `blood pkg search`: use a ready package when it is correct and costs no more memory or time than ours.
 
 ## Next
-1. Build the design in `docs/design/`. Its README has every size, colour and rule.
+1. Settings as drawn in `docs/design/`: General, Commands, Appearance, Advanced, About. The rest of the design is built.
 2. Make the AppImage a full citizen: menu entry, shortcut, start at login.
 3. Then, one at a time: processes, media, browser tabs, quick links. Not started.

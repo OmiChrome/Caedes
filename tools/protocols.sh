@@ -13,7 +13,7 @@ make() { # FOLDER XML...
 }
 w=wayland-protocols
 make caedes_shell $w/stable/{xdg-shell/xdg-shell,viewporter/viewporter,presentation-time/presentation-time,tablet/tablet-v2}.xml \
-  $w/staging/{cursor-shape/cursor-shape-v1,ext-data-control/ext-data-control-v1,fractional-scale/fractional-scale-v1,single-pixel-buffer/single-pixel-buffer-v1,xdg-activation/xdg-activation-v1}.xml \
+  $w/staging/{cursor-shape/cursor-shape-v1,ext-background-effect/ext-background-effect-v1,ext-data-control/ext-data-control-v1,fractional-scale/fractional-scale-v1,single-pixel-buffer/single-pixel-buffer-v1,xdg-activation/xdg-activation-v1}.xml \
   $w/unstable/keyboard-shortcuts-inhibit/keyboard-shortcuts-inhibit-unstable-v1.xml \
   wlr-protocols/unstable/wlr-layer-shell-unstable-v1.xml plasma-wayland-protocols/fake-input.xml
 make caedes_desktop plasma-wayland-protocols/plasma-window-management.xml

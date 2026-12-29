@@ -20,6 +20,29 @@ priv fn kind_of(name: str, folder: bool) -> u64 {
     }
 }
 
+/// What the Information table calls a file.
+priv fn type_name(name: str, folder: bool) -> str {
+    if folder {
+        return "Folder"
+    }
+    if kind_of(name, false) == IMAGE {
+        return "Image"
+    }
+    let dot = name.rfind(".") ?? return "File"
+    if name.len() - dot > 9 || name.len() - dot < 2 || dot == 0 {
+        return "File"
+    }
+    let end = name[dot + 1..name.len()].lower()
+    match end {
+        "txt" | "md" | "markdown" => "Text"
+        "doc" | "docx" | "odt" | "rtf" | "pages" => "Document"
+        "xls" | "xlsx" | "ods" | "csv" => "Spreadsheet"
+        "ppt" | "pptx" | "odp" => "Presentation"
+        "epub" => "Book"
+        _ => "${shown(end.upper())} File"
+    }
+}
+
 /// Names never listed: hidden ones, and what programs keep for themselves. From
 /// src/file-indexer/src/entry-filter.cpp by the Vicinae contributors, GPL-3.0; what it lists that starts
 /// with a dot is hidden anyway.

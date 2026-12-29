@@ -34,7 +34,7 @@ priv const ALL: [Action; 5] = [
     }
     Action {
         op: .Lock
-        title: "Lock screen"
+        title: "Lock Screen"
         icon: "lock"
         keywords: "session"
         question: ""
@@ -43,7 +43,7 @@ priv const ALL: [Action; 5] = [
     }
     Action {
         op: .ShutDown
-        title: "Shut down"
+        title: "Shut Down"
         icon: "power"
         keywords: "shutdown power off turn off halt"
         question: "Shut down this computer?"
@@ -61,7 +61,7 @@ priv const ALL: [Action; 5] = [
     }
     Action {
         op: .LogOut
-        title: "Log out"
+        title: "Log Out"
         icon: "logout"
         keywords: "logout sign out leave session"
         question: "Log out?"
@@ -77,7 +77,7 @@ pub fn entries() -> Vec<cae.Entry> {
         cae.Entry {
             id: a.id()
             title: a.title.clone()
-            subtitle: if a.question.is_empty() { "" } else { "Asks first" }
+            subtitle: "System"
             icon: .Line(a.icon.clone())
             kind: "Command"
             keywords: a.keywords.clone()

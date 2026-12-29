@@ -65,6 +65,7 @@ pub fn Deck.actions(c: Deck, item: str) -> Vec<cae.Action> {
 pub fn Deck.detail(c: Deck, item: str) -> Option<cae.Detail> {
     match c.screen {
         .Snippets => c.snippets.detail(item)
+        .Files => c.files.detail(item)
         .Clipboard => c.clipboard.detail(item)
         _ => .None
     }
@@ -78,19 +79,24 @@ pub fn Deck.run(mut c: Deck, action: str, item: str, query: str) -> cae.Effect {
         .Windows => c.windows.run(action, item, query)
         .Emoji => {
             let out = c.emoji.run(action, item, query)
-            // Counted for "Most used".
+            // Counted for "Frequently Used".
             if out is .Paste(_) || (out is .Copy(_) && action == "copy") {
                 c.home.opened = item.clone()
             }
             out
         }
-        .Snippets => c.snippets.run(action, item, query)
+        .Snippets => {
+            if action == "use" || action == "copy" {
+                c.home.opened = if item.starts_with("snip:") { item.clone() } else { "" }
+            }
+            c.snippets.run(action, item, query)
+        }
         .Files => c.files.run(action, item, query)
         .Clipboard => c.clipboard.run(action, item, query)
     }
 }
 
-/// Before `view`, when the screen opens and when its search text or chip changed: read what it will show.
+/// Before `view`, when the screen opens and when its search text or filter changed: read what it will show.
 pub fn Deck.prepare(mut c: Deck, query: str) needs { cae.Disk } {
     match c.screen {
         .Home => c.home.look(query)
@@ -102,7 +108,9 @@ pub fn Deck.prepare(mut c: Deck, query: str) needs { cae.Disk } {
 
 /// Before `detail`, when another item is selected: read what the pane shows.
 pub fn Deck.point_at(mut c: Deck, item: str) needs { cae.Disk } {
-    if c.screen == .Clipboard {
-        c.clipboard.select(item)
+    match c.screen {
+        .Clipboard => c.clipboard.select(item)
+        .Files => c.files.select(item)
+        _ => {}
     }
 }

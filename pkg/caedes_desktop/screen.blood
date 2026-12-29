@@ -52,7 +52,7 @@ pub impl cae.Command for Windows {
     fn view(c: Windows, query: str) -> cae.View {
         let sections: Vec<cae.Section> = [cae.Section { title: s.name.clone(), note: if s.current { "Current" } else { "" }, items: [] } for s in c.spaces]
         if sections.is_empty() {
-            sections.push(cae.Section { title: "Open windows", items: [] })
+            sections.push(cae.Section { title: "Open Windows", items: [] })
         }
         let n: u64 = 0
         let searching = !query.trim().is_empty()
@@ -84,7 +84,7 @@ pub impl cae.Command for Windows {
         }
         sections.retain({ s => !s.items.is_empty() })
         cae.View {
-            status: if searching { count(rows, "result") } else { count(n, "window") }
+            status: "Switch Windows"
             placeholder: "Search open windows..."
             sections
             note: if rows > 0 { "" } else if searching { "No open window matches." } else { "No windows are open." }
@@ -93,12 +93,12 @@ pub impl cae.Command for Windows {
 
     fn actions(c: Windows, item: str) -> Vec<cae.Action> {
         if c.space(item) is .Some(_) {
-            return [cae.Action { id: "go", title: "Switch to", icon: .Line("enter") }]
+            return [cae.Action { id: "go", title: "Switch to Desktop", icon: .Line("enter") }]
         }
         let .Some(i) = c.place(item) else { return [] }
         let out: Vec<cae.Action> = [
-            cae.Action { id: "focus", title: "Switch to", icon: .Line("enter") }
-            cae.Action { id: "close", title: "Close", icon: .Line("cross"), keys: "Ctrl+D" }
+            cae.Action { id: "focus", title: "Switch to Window", icon: .Line("enter") }
+            cae.Action { id: "close", title: "Close Window", icon: .Line("cross"), keys: "Ctrl+D" }
         ]
         for s in c.spaces {
             // One on several desktops can be moved to any of them alone.

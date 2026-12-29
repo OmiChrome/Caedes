@@ -8,16 +8,16 @@ What was measured, learned and decided. Every number comes from a virtual machin
 
 | | Limit | Measured | Command |
 |---|---|---|---|
-| Hidden, just started, 200 applications / 8 | 6 MB | 2.9 / 2.2 MB | (a), `tools/mem.sh` |
-| Hidden after 2,000 cycles through every screen | 6 MB | 3.0 MB | (a) |
-| Open: every screen but emoji | 20 MB | 8.9 to 9.3 MB | (a) |
-| Open: emoji, the highest | 20 MB | 12.5 MB | (a) |
-| Growth from cycle 200 to cycle 2,000 | 0; fails above 1 MB | +0.15 MB | (a) |
+| Hidden, just started, 200 applications / 8 | 6 MB | 2.9 / 2.4 MB | (a), `tools/mem.sh` |
+| Hidden after 2,000 cycles through every screen | 6 MB | 3.1 MB | (a) |
+| Open: every screen but emoji | 20 MB | 10.6 to 11.1 MB | (a) |
+| Open: emoji, the highest | 20 MB | 14.0 MB | (a) |
+| Growth from cycle 200 to cycle 2,000 | 0; fails above 1 MB | +0.13 MB | (a) |
 | CPU over 10 s idle | 0 ticks | 0 | (a) |
-| Request to panel on screen, p95 | 20 ms | 9.0 ms | (b) |
-| Key to screen, p95 | 16 ms | 3.5 ms | (b) |
+| Request to panel on screen, p95 | 20 ms | 10.9 ms | (b) |
+| Key to screen, p95 | 16 ms | 4.5 ms | (b) |
 | Installed size | 10 MB | 1.23 MiB | `tools/package.sh` |
-| Our code / tests, lines | 19,000 / 3,900 | 18,140 / 3,520 | `tools/lines.sh` |
+| Our code / tests, lines | 19,000 / 3,900 | 18,850 / 3,565 | `tools/lines.sh` |
 
 (a) `tools/kwin.sh tools/soak.sh 2000 10`, with 200 applications, 500 files and 41 copies. (b) `tools/kwin.sh --shell tools/sway-session.sh tools/latency.sh`.
 
@@ -74,6 +74,15 @@ None is used. `color` won for contrast. Taken from the registry it needs a `pack
 
 `std.sys.Clock.zone_offset` gives the same answers as our 5 lines of C but took up to 2.7 ms, and the main loop asks at every event. Not tried: `cbor` for the notes inside settings pages (about 85 lines of ours).
 
+**The look, 29 December 2026**
+- The panel grew from 770 x 480 to 880 x 580, 38 percent more pixels. Open it takes 1.7 MB more than before, hidden the same.
+- KWin does the blurring, asked through `ext-background-effect-v1`. Where that is missing or says it can't blur, the panel is solid: see-through without blur can't be read.
+- Contrast is worked out from the colours, over pure white and pure black behind the glass (`cae.theme.worst`), and a test holds every theme to 4.5. Light on Clear gives 4.2 at the 76 percent of the design, so it gets 79. Users' themes are treated the same.
+- Dimming is off, as drawn. A clear surface still covers the screen while the panel is open, or a click on the bare desktop would not close it. It also tells how large the screen is: text and panel get no larger than fits, so 1920 x 1080 at scale 2 shows them at 86 percent.
+- From two letters on, everything found stands in one list, best first. With one letter it stays sorted by kind.
+- Differences from the pictures: applications keep their subtitle on Home; found letters are coloured in lists too; Processes, browser tabs and web search are missing until they are built; no soft shadow lies under the selected row and the menu; a picture from the clipboard fills the pane, because larger shows more.
+- The last three answers of the calculator are kept in memory, never on the disk.
+
 **Storage**
 - Plain files, no SQLite. In the first trial the clipboard took 0.11 against 0.78 ms per copy, 7 against 17 ms per cold search, 0.7 against 1.1 MB while open. Files, 100,000 names: 0.4 against 2.4 MB a search, a quarter of the disk space, and SQLite finds no scattered letters.
 - A settings file with a mistake is never written to. Changes keep comments; a list with comments inside is left to the user.
@@ -126,16 +135,18 @@ None is used. `color` won for contrast. Taken from the registry it needs a `pack
 **AppImage**
 - Build it on Ubuntu 24.04. A build from Arch needs a newer glibc than other distributions have.
 - Eight libraries go inside (libpng, libsystemd and what that one needs). FreeType, HarfBuzz, Fontconfig, xkbcommon and Wayland come from the system, so fonts and the display behave as they do for other programs.
+- `sqrtf` in our C asked for glibc 2.43 when built on Arch, although it is one instruction. `__builtin_elementwise_sqrt` of clang is only that instruction.
 - The program finds its libraries through its own rpath. `LD_LIBRARY_PATH` would be inherited by every application started from Caedes.
 
 ## Known problems
+- Settings have the new colours but not the new layout, and no switch for the glass yet: it is set in the file.
 - The AppImage has no "Start when I log in", no menu entry and no shortcut yet. KWin 6.7 and older will not let it list windows or paste, because no `.desktop` file names it.
 - Files on another disk than the home folder are not found, and not remembered once opened: looking at a network folder that is offline would hold up the panel. A network folder mounted straight in the home folder still could.
 - `cfgbackup` does not find `config-backup`: letters left out and a dash skipped do not go together.
 - A random mix of a and b, megabytes of it, takes a clipboard search 10 to 20 ms.
 - If power fails while a pin is written, that one item can be lost.
 - Very large pictures have no preview: an interlaced PNG or a JPEG that needs more than 40 MB to decode.
-- **Never tried:** a real desktop, a graphics card, several screens, the real tray, a real power action, dbus-broker, KWin before 6.8, a real terminal for pasting.
+- **Never tried:** a real desktop, a graphics card and with it the blur (KWin without one says it can't, so only the asking is tested), several screens, the real tray, a real power action, dbus-broker, KWin before 6.8, a real terminal for pasting.
 - Right-to-left text is right by itself, but lines that mix directions are not reordered.
 - Nine settings pages for hardware that may be missing (touchpad, Bluetooth and others) always show.
 - `{cursor}` in a snippet is removed but does not move the cursor.

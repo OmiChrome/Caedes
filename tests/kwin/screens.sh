@@ -12,7 +12,7 @@ out/test/window editor >"$HOME/editor" & e=$!; sleep 0.4
 got() { local i; for i in $(seq 100); do grep -qF "PASTE $2 <$3" "$HOME/$1" && return; sleep 0.02; done; cat "$HOME/$1"; fail "$1 did not get '$3' with $2"; }
 
 # Emoji: pasted into the window the user came from.
-"$bin" emoji; expect screen emoji; expect shown 1; typed rocket; expect status rocket; expect primary "Paste to Test Editor"; shot emoji-search
+"$bin" emoji; expect screen emoji; expect shown 1; typed rocket; expect status Rocket; expect primary "Paste to Test Editor"; shot emoji-search
 key return; expect shown 0; got editor Ctrl+V "🚀"
 # Used once, it comes first.
 "$bin" emoji; expect item emoji:🚀; shot emoji; key escape; expect screen home; "$bin" hide
@@ -31,7 +31,7 @@ home; typed sig; expect item snip:Signature; expect primary "Paste to Test Conso
 key return; expect shown 0; got console Ctrl+Shift+V "Kind regards,"
 # The screen: preview, a new one through the form, kept in the file beside what was there.
 "$bin" snippets; expect screen snippets; expect item snip:Signature; shot snippets
-key ctrl+n; expect form "New snippet"; shot snippet-form
+key ctrl+shift+n; expect form "New snippet"; shot snippet-form
 key return; typed Greeting; key return; key down; key return; typed "Hello from {date}"; key return; shot snippet-typed
 # To the Save button, wherever it stands.
 for _ in $(seq 6); do [ "$(get item)" = save ] && break; key down; sleep 0.05; done; expect item save; key return; expect form ""

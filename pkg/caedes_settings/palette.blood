@@ -87,21 +87,22 @@ priv fn read_palette(id: str, text: str) -> Palette fails { cae.Failed } {
 /// One of our own themes, as a parent for a theme file.
 priv fn as_palette(t: cae.Theme) -> Palette {
     let c = t.colors
+    let back = c.background | BLACK
     let paints: Vec<(str, Paint)> = []
     for (key, value) in [
-        ("core.background", c.background)
+        ("core.background", back)
         ("core.foreground", c.text)
-        ("core.secondary_background", c.footer)
-        ("core.border", c.border)
-        ("core.accent", c.accent)
+        ("core.secondary_background", cae.lay(c.button, back))
+        ("core.border", cae.lay(c.outline, back))
+        ("core.accent", c.selection)
         ("accents.red", c.danger)
-        ("accents.blue", c.accent)
+        ("accents.blue", c.selection)
         ("text.muted", c.muted)
         ("list.item.selection.background", c.selection)
         ("list.item.selection.foreground", c.on_selection)
         ("list.item.selection.secondary_foreground", c.on_selection_muted)
-        ("input.background", c.surface)
-        ("input.border", c.surface_border)
+        ("input.background", cae.lay(c.field, back))
+        ("input.border", cae.lay(c.outline, back))
         ("main_window.dim", c.dim)
     ] {
         paints.push((key.clone(), .Plain(value)))
@@ -254,7 +255,7 @@ priv fn color(mut left: u64, family: [Palette], key: str) -> u32 fails { cae.Fai
                 return color(mut left, parents, key)?
             }
             match key {
-                "core.background" => ours.background
+                "core.background" => ours.background | BLACK
                 "core.foreground" => readable(ours.text, [(color(mut left, family, "core.background")?, 7.0)])
                 "core.accent" => color(mut left, family, "accents.blue")?
                 "core.secondary_background" => faint(mut left, family, 60)?
@@ -262,7 +263,7 @@ priv fn color(mut left: u64, family: [Palette], key: str) -> u32 fails { cae.Fai
                 // The original falls back to the footer's colour, which can hardly be seen.
                 "list.item.selection.background" => mix(color(mut left, family, "core.accent")?, color(mut left, family, "core.background")?, 400)
                 "accents.red" => ours.danger
-                "accents.blue" => ours.accent
+                "accents.blue" => ours.selection
                 _ => color(mut left, family, "core.foreground")?
             }
         }

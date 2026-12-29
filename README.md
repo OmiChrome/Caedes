@@ -8,10 +8,10 @@ Press **Meta+Space** and type. Caedes finds and starts applications, switches wi
 
 | Measured in a virtual machine, 200 applications | |
 |---|---|
-| Memory while hidden | 2.9 to 3.0 MB |
-| Memory while open | 8.9 to 9.3 MB; emoji 12.5 |
+| Memory while hidden | 2.9 to 3.1 MB |
+| Memory while open | 10.6 to 11.1 MB; emoji 14.0 |
 | CPU while idle | 0 |
-| From the command to the panel on screen, p95 | 9.0 ms |
+| From the command to the panel on screen, p95 | 10.9 ms |
 | Installed size | 1.3 MB |
 
 How each number was measured, and what it leaves out: [docs/FINDINGS.md](docs/FINDINGS.md).
@@ -55,11 +55,14 @@ chmod +x Caedes-x86_64.AppImage
 |---|---|
 | Meta+Space | open or close |
 | Enter | do what the bottom bar says |
-| Ctrl+B | all actions of the selected item |
-| Tab, arrow keys | move |
+| Ctrl+K | all actions of the selected item; type to search them |
+| Arrow keys, Ctrl+N and Ctrl+P | move |
+| Tab | next filter, such as only images |
 | Escape | clear, then back, then close |
 
 `caedes clipboard`, `files`, `windows`, `emoji`, `snippets` and `settings` open one screen directly, so Plasma can give each its own shortcut. `caedes toggle` opens and closes the panel.
+
+**Glass:** on Plasma 6.7 and newer with a graphics card, the desktop shows through the panel, blurred by KWin. Elsewhere the panel is solid. `glass = "off"`, `"subtle"` or `"clear"` under `[appearance]` in `~/.config/caedes/config.toml` chooses how much.
 
 **Clipboard:** Caedes remembers what you copy for 30 days, on your disk only and readable by you only. Settings, General turns it off or changes the days. What a password manager marks as secret is never read.
 
@@ -68,11 +71,11 @@ These steps need a real desktop. **Save your work before step 7.**
 1. **Shortcut.** Press Meta+Space, twice. If another program has it, Caedes says so: choose another key in Settings.
 2. **Speed.** Open and close it 20 times, then type quickly. Nothing should lag, flicker or appear in the wrong place.
 3. **Applications.** Start one. It should come up in front. Plain icons for a moment are normal the first time.
-4. **Actions.** Ctrl+B on an application, make it a favourite, clear the search: it should be at the top.
+4. **Actions.** Ctrl+K on an application, make it a favourite, clear the search: it should be at the top.
 5. **Tray.** Left click opens the panel, right click shows a menu.
 6. **Calculator.** `12 ft in cm`, `18% of 2450`. Enter copies the answer.
 7. **Power.** `lock`, then `suspend`, and only then `log out`, which asks first. Does the shortcut still work after each?
-8. **Look.** Change the theme and size in Settings, Appearance. With a second screen, open the panel on each.
+8. **Look.** Is the desktop behind the panel blurred, up to the round corners and not beyond? Can you read everything over a white window? Change the theme and size in Settings, Appearance. With a second screen, open the panel on each.
 9. **Pasting.** Copy some texts and a picture. Open `clipboard` from a text editor, press Enter on one: it should appear there. The same in a terminal, and with an emoji.
 10. **Files and windows.** Find a file by three letters of its name. Switch to another window. Type `display`: System Settings should open.
 11. **Login.** Turn on "Start when I log in", log out and in, press the shortcut.

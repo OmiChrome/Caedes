@@ -17,7 +17,12 @@ pub fn answer(query: str) -> Option<cae.Hero> {
         hero.to.push(" ${UNITS[u].symbol}")
         hero.to_note = capital(UNITS[u].many)
         if r.source is .Some(from) {
-            hero.from_note = "${capital(UNITS[from].many)} to ${UNITS[u].many}"
+            hero.from_note = capital(UNITS[from].many)
+            // The other side of the card says into what.
+            let cut = std.num.max(hero.from.rfind(" to ") ?? 0, hero.from.rfind(" in ") ?? 0)
+            if cut > 0 {
+                hero.from = hero.from[0..cut].clone()
+            }
         }
     }
     .Some(hero)

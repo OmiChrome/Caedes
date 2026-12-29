@@ -14,7 +14,9 @@ pub struct RawEvent {
 }
 
 pub shareable extern service Wl {
-    fn show(w: i32, h: i32, dim: u32) -> i32 = "cae_wl_show";
+    fn show(w: i32, h: i32, dim: u32, glass: i32) -> i32 = "cae_wl_show";
+    fn blurs() -> i32 = "cae_wl_blurs";
+    fn room(high: i32) -> i32 = "cae_wl_room";
     fn hide() = "cae_wl_hide";
     fn shown() -> i32 = "cae_wl_shown";
     fn scale() -> i32 = "cae_wl_scale";
@@ -84,8 +86,8 @@ pub layer Live: cae.Shell, cae.Focus, Timing needs { Wl, cae.render.Raster } {
     fn front() -> u64 {
         state.with { mut s => s.front }
     }
-    fn show(width: i32, height: i32, dim: u32) fails { cae.Failed } {
-        let code = Wl.show(width, height, dim)
+    fn show(width: i32, height: i32, dim: u32, glass: i32) fails { cae.Failed } {
+        let code = Wl.show(width, height, dim, glass)
         if code != 0 {
             fail cae.Failed { what: match code {
                 1 => "no Wayland display"
@@ -94,6 +96,8 @@ pub layer Live: cae.Shell, cae.Focus, Timing needs { Wl, cae.render.Raster } {
             } }
         }
     }
+    fn blurs() -> bool { Wl.blurs() != 0 }
+    fn room() -> (i32, i32) { (Wl.room(0), Wl.room(1)) }
     fn hide() {
         Wl.hide()
         cae.render.Raster.picture(1, "")

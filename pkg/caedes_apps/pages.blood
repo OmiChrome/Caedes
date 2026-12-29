@@ -99,7 +99,8 @@ pub fn page_entry(p: Page) -> cae.Entry {
         id: "page:${p.name}"
         title: p.title.clone()
         icon: if p.icon.is_empty() { .Line("gear") } else { .Theme(p.icon.clone()) }
-        kind: "Settings"
+        subtitle: "System Settings"
+        kind: "Settings Page"
         keywords: p.keywords.clone()
     }
 }

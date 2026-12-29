@@ -5,13 +5,16 @@ pub struct Files {
     /// Seconds since 1970, and seconds east of UTC.
     priv now: u64
     priv offset: i32
-    priv chip: u64 = 0
+    priv filter: u64 = 0
+    /// The selected file, and how many bytes it has.
+    priv shown: str = ""
+    priv size: u64 = 0
     priv home: str = ""
     priv rows: Vec<Row> = []
     priv state: State = .Before
 }
 
-/// What the rows are, for the status line and the headings.
+/// What the rows are, for the headings.
 @derive(Copy, Eq)
 priv enum State {
     /// Files opened before.
@@ -35,7 +38,7 @@ priv struct Row {
 
 /// At most so many rows under `Best matches`.
 priv const BEST: u64 = 5
-priv const CHIPS: [str; 4] = ["All", "Folders", "Documents", "Images"]
+priv const FILTERS: [str; 4] = ["All Files", "Folders", "Documents", "Images"]
 priv const KINDS: [u64; 4] = [0, FOLDER, DOCUMENT, IMAGE]
 
 pub fn Files.new(now: u64, offset: i32) -> Files {
@@ -47,7 +50,8 @@ pub fn Files.new(now: u64, offset: i32) -> Files {
 pub fn Files.look(mut f: Files, query: str) needs { std.sys.Fs, std.sys.Env } {
     f.home = home_dir()
     f.rows.clear()
-    let kind = KINDS[f.chip]
+    f.shown = ""
+    let kind = KINDS[f.filter]
     let text = query.trim()
     if text.is_empty() {
         f.state = .Before
@@ -100,7 +104,7 @@ pub fn quick(query: str, max: u64) -> Vec<cae.Item> needs { std.sys.Fs, std.sys.
         return []
     }
     let home = home_dir()
-    [item(r, home, "File") for r in find(query, 0, max).0]
+    [item(r, home) for r in find(query, 0, max).0]
 }
 
 priv fn base(path: str) -> str {
@@ -108,17 +112,38 @@ priv fn base(path: str) -> str {
     path[cut + 1..path.len()].clone()
 }
 
-priv fn item(r: Row, home: str, kind: str) -> cae.Item {
-    let dir = std.path.parent(r.path) ?? "/"
+/// The folder it is in, with `~` for the home folder.
+priv fn where(path: str, home: str) -> str {
+    let dir = std.path.parent(path) ?? "/"
     if home.len() > 1 && "$dir/".starts_with("$home/") {
         dir = "~${dir[home.len()..dir.len()]}"
     }
-    let icon = match kind_of(r.path, r.folder) {
-        k if k == FOLDER => "folder"
-        k if k == IMAGE => "image"
+    shown(dir)
+}
+
+priv fn icon(r: Row) -> cae.Icon {
+    .Line(match type_name(base(r.path), r.folder) {
+        "Folder" => "folder"
+        "Image" => "image"
+        "Text" => "text"
         _ => "file"
+    })
+}
+
+priv fn item(r: Row, home: str) -> cae.Item {
+    cae.Item { id: "file:${r.path}", title: shown(base(r.path)), subtitle: where(r.path, home), icon: icon(r), kind: if r.folder { "Folder" } else { "File" }, marks: r.marks }
+}
+
+/// Read how large the selected file is.
+pub fn Files.select(mut f: Files, item: str) needs { std.sys.Fs } {
+    if f.shown != item {
+        // One that has gone since has no size.
+        f.shown = ""
+        let path = path_in(item) ?? return
+        let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return
+        f.size = s.len
+        f.shown = item.clone()
     }
-    cae.Item { id: "file:${r.path}", title: shown(base(r.path)), subtitle: shown(dir), icon: .Line(icon), kind: kind.clone(), marks: r.marks }
 }
 
 /// A name with what would break or falsify the line taken out: control characters, and marks that turn
@@ -200,14 +225,9 @@ pub impl cae.Command for Files {
             if sections.is_empty() || sections[sections.len() - 1].title != title {
                 sections.push(cae.Section { title, items: [] })
             }
-            sections[sections.len() - 1].items.push(item(r, c.home, ago(r.changed, c.now, c.offset)))
+            sections[sections.len() - 1].items.push(cae.Item { subtitle: "", kind: "", ..item(r, c.home) })
         }
         let n = c.rows.len()
-        let status = if c.state is .Search { .. } {
-            if n == SHOWN { "Best $n files" } else if n == 1 { "1 file" } else if n == 0 { "No files" } else { "$n files" }
-        } else {
-            "Files"
-        }
         let note = match c.state {
             .Search { index: false, .. } => "Your files are still being read. Search again in a moment."
             .Search { cut: true, .. } => "There are too many files: some folders are left out."
@@ -215,35 +235,48 @@ pub impl cae.Command for Files {
             _ => ""
         }
         cae.View {
-            status
-            placeholder: "Search files"
-            chips: CHIPS.to_vec()
-            chip: c.chip
+            status: "Search Files"
+            placeholder: "Search files by name..."
+            filters: FILTERS.to_vec()
+            filter: c.filter
             sections
+            detail: if n == 0 { .None } else { .Some(cae.Detail {}) }
             note
         }
     }
 
+    fn detail(c: Files, item: str) -> Option<cae.Detail> {
+        let path = path_in(item) ?? return .None
+        let at = c.rows.find_index({ r => r.path == path }) ?? return .None
+        let r: view Row = c.rows[at]
+        let facts = [("Where", where(path, c.home)), ("Type", type_name(base(path), r.folder))].to_vec()
+        if !r.folder && c.shown == item {
+            facts.push(("Size", cae.size_name(c.size)))
+        }
+        facts.push(("Changed", ago(r.changed, c.now, c.offset)))
+        .Some(cae.Detail { icon: icon(r), name: shown(base(path)), facts })
+    }
+
     fn actions(c: Files, item: str) -> Vec<cae.Action> {
-        let _ = c.chip
+        let _ = c.filter
         if path_in(item) is .None {
             return []
         }
         [
             cae.Action { id: "open", title: "Open", icon: .Line("enter") }
-            cae.Action { id: "folder", title: "Show in folder", icon: .Line("folder"), keys: "Ctrl+Enter" }
-            cae.Action { id: "path", title: "Copy path", icon: .Line("copy"), keys: "Ctrl+Shift+C" }
-            cae.Action { id: "name", title: "Copy name", icon: .Line("text") }
-            cae.Action { id: "file", title: "Copy file", icon: .Line("file") }
+            cae.Action { id: "folder", title: "Show in Folder", icon: .Line("folder"), keys: "Ctrl+Enter" }
+            cae.Action { id: "path", title: "Copy Path", icon: .Line("copy"), keys: "Ctrl+Shift+C" }
+            cae.Action { id: "name", title: "Copy Name", icon: .Line("text") }
+            cae.Action { id: "file", title: "Copy File", icon: .Line("file") }
         ]
     }
 
     fn run(mut c: Files, action: str, item: str, query: str) -> cae.Effect {
         let _ = query.len()
-        if (try std.text.strip_prefix(action, "chip:")) is .Ok(n) {
-            let at = std.num.parse_u64(n) ?? CHIPS.len()
-            if at < CHIPS.len() {
-                c.chip = at
+        if (try std.text.strip_prefix(action, "filter:")) is .Ok(n) {
+            let at = std.num.parse_u64(n) ?? FILTERS.len()
+            if at < FILTERS.len() {
+                c.filter = at
             }
             return .Refresh
         }

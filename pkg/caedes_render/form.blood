@@ -1,8 +1,9 @@
-/// Settings and editors.
+/// Settings and editors. The settings do not look like `docs/design/` yet: that is the next part.
 namespace cae.render
 
 /// Empty space above the first row.
 priv const FORM_TOP: i32 = 14
+priv const SIDE: i32 = 200
 
 /// Themes need a taller row.
 priv fn form_row_height(r: cae.Row) -> i32 {
@@ -10,21 +11,20 @@ priv fn form_row_height(r: cae.Row) -> i32 {
 }
 
 priv fn draw_form(mut p: Pen, v: cae.View, f: cae.Form, ui: Ui) needs { cae.Shell, Icons } {
-    let side = p.m.sidebar
-    let r = p.m.radius
-    fill(mut p, 0, 0, side, p.m.height, r, p.c.footer)
-    fill(mut p, side - r, 0, r, p.m.height, 0, p.c.footer)
-    fill(mut p, side - 1, 0, 0, p.m.height, 0, p.c.separator)
-    text(mut p, f.heading, p.m.pad, 27, side - 30, Style { size: 16, face: BOLD, color: p.c.text })
+    let side = SIDE
+    fill(mut p, side, 0, 0, p.m.height, 0, p.c.separator)
+    text(mut p, f.heading, p.m.pad, 27, side - 30, Style { size: 17, face: SEMIBOLD, color: p.c.text })
     for i in 0..f.tabs.len() {
         let y = 50 + i.to_i32() * 40
         let color = cae.blend(p.c.text, p.c.muted, 600)
         if i == f.tab {
-            select(mut p, 10, y, side - 20, 38)
+            bead(mut p, 10, y, side - 20, 38, 9)
             color = p.c.on_selection
         }
-        icon(mut p, f.tabs[i].icon, 29, y + 19, 17, color)
-        text(mut p, f.tabs[i].title, 48, y + 19, side - 64, Style { size: p.m.text_title, color })
+        if f.tabs[i].icon is .Line(name) {
+            glyph_at(mut p, name, 29, y + 19, 19, color)
+        }
+        text(mut p, f.tabs[i].title, 48, y + 19, side - 64, Style { size: p.m.text_body, color })
         hit(mut p, 0, y - 1, side - 1, 40, .Tab { at: i })
     }
     if f.about is .Some(a) {
@@ -47,7 +47,7 @@ priv fn draw_form(mut p: Pen, v: cae.View, f: cae.Form, ui: Ui) needs { cae.Shel
 priv fn form_row(
     mut p: Pen, r: cae.Row, s: Spot, x: i32, y: i32, right: i32, on: bool, editing: bool,
 ) needs { cae.Shell } {
-    let title = Style { size: p.m.text_title, color: p.c.text }
+    let title = Style { size: p.m.text_body, color: p.c.text }
     if r.control is .Swatches { at, items } {
         text(mut p, r.title, x, y + 13, 0, Style { face: MEDIUM, ..title })
         swatches(mut p, at, items, s.at, x, y + 31, right)
@@ -55,7 +55,7 @@ priv fn form_row(
     }
     if on {
         // A quiet marker for the row the keyboard is on.
-        fill(mut p, x - 12, y + 14, 3, s.h - 28, 1, p.c.accent_edge)
+        fill(mut p, x - 12, y + 14, 3, s.h - 28, 1, p.c.mark)
     }
     let cy = y + s.h / 2
     hit(mut p, x - 12, y, right - x + 12, s.h, .Row { at: s.at, part: 0 })
@@ -71,14 +71,14 @@ priv fn control(mut p: Pen, c: cae.Control, right: i32, cy: i32, editing: bool) 
     let body = Style { size: p.m.text_body, color: p.c.text }
     match c {
         .Toggle(yes) => {
-            fill(mut p, right - 40, cy - 12, 40, 24, 12, if yes { p.c.accent } else { p.c.switch_off })
-            fill(mut p, if yes { right - 21 } else { right - 37 }, cy - 9, 18, 18, 9, p.c.knob)
+            fill(mut p, right - 40, cy - 12, 40, 24, 12, if yes { p.c.selection } else { p.c.button })
+            fill(mut p, if yes { right - 21 } else { right - 37 }, cy - 9, 18, 18, 9, 0xffffffff)
             right - 40
         }
         .Choice { at, options } => {
             let s = options.get_cloned(at) ?? ""
             let w = std.num.min(width(p, s, body), 220) + 36
-            let x = boxed(mut p, w, right, cy, p.c.surface, p.c.surface_border)
+            let x = boxed(mut p, w, right, cy, p.c.field, p.c.outline)
             text(mut p, s, x + 11, cy, w - 36, body)
             glyph_at(mut p, "down", right - 15, cy, 14, p.c.muted)
             x
@@ -89,19 +89,19 @@ priv fn control(mut p: Pen, c: cae.Control, right: i32, cy: i32, editing: bool) 
             } else if keys.is_empty() {
                 pill(mut p, "Not set", right, cy, Style { color: p.c.muted, ..body })
             } else {
-                caps(mut p, keys, right, cy)
+                caps(mut p, keys, right, cy, p.c.text)
             }
         }
         .Field(s) => {
             let w: i32 = 240
-            let x = boxed(mut p, w, right, cy, p.c.surface, if editing { p.c.accent_edge } else { p.c.surface_border })
+            let x = boxed(mut p, w, right, cy, p.c.field, if editing { p.c.mark } else { p.c.outline })
             let long = width(p, s, body)
             // Keep the end in sight.
             let left = x + 11 - std.num.max(long - (w - 22), 0)
             clip(mut p, x + 8, cy - 15, w - 16, 30)
             text(mut p, s, left, cy, 0, body)
             if editing {
-                fill(mut p, left + long + 1, cy - 9, 0, 18, 0, p.c.accent_edge)
+                fill(mut p, left + long + 1, cy - 9, 0, 18, 0, p.c.mark)
             }
             unclip(mut p)
             x
@@ -134,16 +134,16 @@ priv fn swatches(mut p: Pen, at: u64, items: Vec<cae.Swatch>, row: u64, x: i32, 
         fill(mut p, sx + 11, y + 13, w - 22, 10, 2, s.selection)
         fill(mut p, sx + 11, y + 29, w / 2, 5, 2, cae.blend(s.text, s.background, 500) | 0xff000000)
         text(mut p, s.name, sx + 11, y + 70, w - 20, Style { size: p.m.text_small, color: s.text })
-        stroke(mut p, sx, y, w, 86, 8, if i == at { 2 } else { 1 }, if i == at { p.c.accent_edge } else { p.c.border })
+        stroke(mut p, sx, y, w, 86, 8, if i == at { 2 } else { 1 }, if i == at { p.c.mark } else { p.c.border })
         hit(mut p, sx, y, w, 86, .Row { at: row, part: i + 1 })
     }
 }
 
 priv fn about(mut p: Pen, a: cae.About, ui: Ui) needs { cae.Shell } {
-    let cx = (p.m.sidebar + p.m.width) / 2
-    brand(mut p, cx, 127, 76, p.c.background)
-    centred(mut p, a.name, cx, 200, 0, Style { size: 28, face: BOLD, color: p.c.text })
-    centred(mut p, a.tagline, cx, 233, 0, Style { size: p.m.text_title, color: cae.blend(p.c.text, p.c.muted, 600) })
+    let cx = (SIDE + p.m.width) / 2
+    glyph_at(mut p, "drop", cx, 127, 76, p.c.brand)
+    centred(mut p, a.name, cx, 200, 0, Style { size: 30, face: SEMIBOLD, color: p.c.text })
+    centred(mut p, a.tagline, cx, 233, 0, Style { size: p.m.text_row, color: cae.blend(p.c.text, p.c.muted, 600) })
     let y: i32 = 257
     let quiet = Style { size: p.m.text_body, color: p.c.muted }
     for ln in a.lines {
@@ -160,7 +160,7 @@ priv fn about(mut p: Pen, a: cae.About, ui: Ui) needs { cae.Shell } {
         let w = width(p, a.buttons[i].title, label) + 28
         fill(mut p, x, y + 6, w, 36, 8, p.c.button)
         if i == ui.at {
-            stroke(mut p, x, y + 6, w, 36, 8, 1, p.c.accent_edge)
+            stroke(mut p, x, y + 6, w, 36, 8, 1, p.c.mark)
         }
         text(mut p, a.buttons[i].title, x + 14, y + 24, 0, label)
         hit(mut p, x, y + 6, w, 36, .Row { at: i, part: 0 })

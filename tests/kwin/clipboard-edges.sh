@@ -10,11 +10,11 @@ pic() { "$bin" state >/dev/null; shot "$1"; magick "$SHOTS/$1.png" -crop 1x1+650
 start serve
 # A picture stays in the preview when the list is read again.
 copy -t image/png <"$HOME/a.png"; "$bin" clipboard; expect count 1; sleep 0.6; a=$(pic edge-picture)
-key ctrl+p; sleep 0.4; [ "$(pic edge-pinned)" = "$a" ] || fail "the preview went away with pinning"
+key ctrl+shift+p; sleep 0.4; key ctrl+k; typed unpin; expect menu Unpin; key escape; expect menu ""; [ "$(pic edge-pinned)" = "$a" ] || fail "the preview went away with pinning"
 printf 'some text' | copy; expect count 2; sleep 0.3; [ "$(pic edge-copied)" = "$a" ] || fail "the preview went away with a copy"
 "$bin" hide
 # Ctrl+V gives our own copy too.
-"$bin" show; key ctrl+u; key escape; expect screen home; typed "2+3"; expect count 1; key Return; expect shown 0; [ "$(wl-paste -n)" = 5 ] || fail "copied '$(wl-paste -n)'"
+"$bin" show; key ctrl+u; key escape; expect screen home; typed "2+3"; expect count 2; expect status Calculator; key Return; expect shown 0; [ "$(wl-paste -n)" = 5 ] || fail "copied '$(wl-paste -n)'"
 "$bin" show; key ctrl+u; expect query ""; key ctrl+v; expect query 5; key ctrl+u; printf 'theirs' | copy; key ctrl+v; expect query theirs; key ctrl+u; "$bin" hide
 # The whole list of snippets does not stay in memory with a form.
 s=$XDG_CONFIG_HOME/caedes/snippets.toml; : >"$s"; long=$(head -c 49000 /dev/zero | tr '\0' x)

@@ -18,20 +18,32 @@ pub struct Home {
     pub offset: i32 = 0
     /// What was opened last, until the app has counted it.
     pub opened: str = ""
+    /// The answers used last, newest first.
+    priv sums: Vec<Sum> = []
+}
+
+/// How many answers are remembered: together under 1 KB.
+priv const SUMS: u64 = 3
+
+priv struct Sum {
+    query: str
+    from: str
+    to: str
 }
 
 priv const CALC: str = "calc"
+priv const LOOK_IN_FILES: str = "find:files"
 
-/// Name, title, icon and more words that find it.
-priv const COMMANDS: [(str, str, str, str); 8] = [
-    ("settings", "Settings", "gear", "preferences options configure theme shortcut")
-    ("clipboard", "Clipboard History", "clipboard", "copied paste copies")
-    ("files", "Search Files", "folder", "find documents folders")
-    ("windows", "Switch Windows", "windows", "open windows virtual desktops")
-    ("emoji", "Emoji", "smile", "smiley symbol picker")
-    ("snippets", "Snippets", "text", "text template paste")
-    ("reload", "Refresh applications", "restart", "reload rescan")
-    ("quit", "Quit Caedes", "cross", "exit stop close")
+/// Name, title, subtitle, icon and more words that find it.
+priv const COMMANDS: [(str, str, str, str, str); 8] = [
+    ("settings", "Settings", "Caedes", "gear", "preferences options configure theme shortcut")
+    ("clipboard", "Clipboard History", "Clipboard", "clipboard", "copied paste copies")
+    ("files", "Search Files", "Files", "file", "find documents folders")
+    ("windows", "Switch Windows", "Windows", "windows", "open windows virtual desktops")
+    ("emoji", "Search Emoji", "Emoji", "smile", "smiley symbol picker")
+    ("snippets", "Snippets", "Text", "text", "text template paste")
+    ("reload", "Refresh Applications", "Caedes", "restart", "reload rescan")
+    ("quit", "Quit Caedes", "Caedes", "cross", "exit stop close")
 ]
 
 /// Fewest letters for which more than names in memory is searched.
@@ -41,8 +53,8 @@ priv const MOST_FOUND: u64 = 5
 /// Take in a new list of applications and settings pages.
 pub fn Home.fill(mut h: Home, move apps: Vec<cae.apps.App>, pages: Vec<cae.apps.Page>) {
     h.entries = [
-        cae.Entry { id: "cmd:$name", title: title.clone(), subtitle: "Caedes", icon: .Line(icon.clone()), kind: "Command", keywords: words.clone() }
-        for (name, title, icon, words) in COMMANDS
+        cae.Entry { id: "cmd:$name", title: title.clone(), subtitle: about.clone(), icon: .Line(icon.clone()), kind: "Command", keywords: words.clone() }
+        for (name, title, about, icon, words) in COMMANDS
     ]
     h.entries.append_move(cae.power.entries())
     for a in mut apps {
@@ -65,7 +77,7 @@ pub fn Home.windows(mut h: Home, open: Vec<cae.windows.Window>) {
 
 /// Read what matches from the disk.
 pub fn Home.look(mut h: Home, query: str) needs { cae.Disk } {
-    h.found = if query.trim().len() < ENOUGH { [] } else { cae.snippets.quick(query, MOST_FOUND) }
+    h.found = if std.text.char_count(query.trim()) < ENOUGH { [] } else { cae.snippets.quick(query, MOST_FOUND) }
     h.files = cae.files.quick(query, MOST_FOUND)
 }
 
@@ -78,29 +90,59 @@ pub fn Home.rest(mut h: Home) {
 
 pub fn Home.view(h: Home, query: str) -> cae.View {
     let sections = cae.search.root(h.entries, h.uses, h.config, query, h.now)
+    let typed = query.trim()
+    if std.text.char_count(typed) >= ENOUGH {
+        h.mix(mut sections, typed)
+    }
+    let status = ""
     if cae.calc.answer(query) is .Some(card) {
+        status = "Calculator"
+        let recent: Vec<cae.Item> = []
+        for i in 0..h.sums.len() {
+            let s: view Sum = h.sums[i]
+            if s.query != typed {
+                recent.push(cae.Item { id: "sum:$i", title: s.from.clone(), icon: .Line("calculator"), kind: s.to.clone() })
+            }
+        }
+        if !recent.is_empty() {
+            sections.insert(0, cae.Section { title: "Recent", items: recent }) ?? ()
+        }
         let answer = cae.Item { id: CALC, title: "Calculator", hero: .Some(card.clone()) }
         sections.insert(0, cae.Section { title: "Calculator", items: [answer] }) ?? ()
     }
-    if !h.found.is_empty() {
-        let own = cae.Section { title: "Snippets", items: h.found.clone() }
-        // Someone who types a snippet's whole keyword wants it.
-        let named = !h.found[0].alias.is_empty() && h.found[0].alias.lower() == query.trim().lower()
-        if named { sections.insert(0, own) ?? () } else { sections.push(own) }
+    cae.View { status, placeholder: "Search for apps and commands...", back: false, sections }
+}
+
+/// Snippets and files join what was found, and below it stands where else to look.
+priv fn Home.mix(h: Home, mut sections: Vec<cae.Section>, typed: str) {
+    let all: Vec<cae.Item> = if sections.is_empty() { [] } else { std.mem.replace(mut sections[0].items, []) }
+    // Someone who types a snippet's whole keyword wants it.
+    let named = !h.found.is_empty() && !h.found[0].alias.is_empty() && h.found[0].alias.lower() == typed.lower()
+    if named {
+        let first = h.found.clone()
+        first.append_move(move all)
+        all = first
+    } else {
+        all.append_move(h.found.clone())
     }
-    if !h.files.is_empty() {
-        sections.push(cae.Section { title: "Files", items: h.files.clone() })
+    all.append_move(h.files.clone())
+    sections.clear()
+    if !all.is_empty() {
+        sections.push(cae.Section { title: "Results", items: all })
     }
-    let n: u64 = 0
-    for s in sections {
-        n += s.items.len()
-    }
-    cae.View {
-        status: if query.is_empty() { "Caedes" } else if n == 1 { "1 result" } else { "$n results" }
-        placeholder: "Search for anything..."
-        back: false
-        sections
-    }
+    let short = if typed.len() <= 40 { typed.clone() } else { "${typed[0..typed.floor_char_boundary(38)]}..." }
+    let files = cae.Item { id: LOOK_IN_FILES, title: "Search Files", subtitle: "Files", icon: .Line("search"), kind: "Command" }
+    sections.push(cae.Section { title: "Use “$short” with...", items: [files] })
+}
+
+/// Remember an answer that was used, for as long as the program runs.
+priv fn Home.keep_sum(mut h: Home, query: str) {
+    let card = cae.calc.answer(query) ?? return
+    let q = query.trim()
+    if q.len() > 100 { return }
+    h.sums.retain({ s => s.query != q })
+    h.sums.insert(0, Sum { query: q, from: card.from.clone(), to: card.to.clone() }) ?? ()
+    h.sums.truncate(SUMS)
 }
 
 pub fn Home.actions(h: Home, item: str) -> Vec<cae.Action> {
@@ -108,15 +150,22 @@ pub fn Home.actions(h: Home, item: str) -> Vec<cae.Action> {
     if item.is_empty() { return out }
     if item == CALC {
         return [
-            cae.Action { id: "copy-answer", title: "Copy answer", icon: .Line("copy") }
-            cae.Action { id: "copy-card", title: "Copy question and answer", icon: .Line("text"), keys: "Ctrl+Shift+C" }
-            cae.Action { id: "go-on", title: "Go on with the answer", icon: .Line("calculator"), keys: "Ctrl+Enter" }
+            cae.Action { id: "copy-answer", title: "Copy Answer", icon: .Line("copy") }
+            cae.Action { id: "copy-card", title: "Copy Question and Answer", icon: .Line("text"), keys: "Ctrl+Shift+C" }
+            cae.Action { id: "go-on", title: "Go On with the Answer", icon: .Line("calculator"), keys: "Ctrl+Enter" }
         ]
     }
+    if item.starts_with("sum:") {
+        return [
+            cae.Action { id: "copy-sum", title: "Copy Answer", icon: .Line("copy") }
+            cae.Action { id: "ask-again", title: "Ask This Again", icon: .Line("calculator"), keys: "Ctrl+Enter" }
+        ]
+    }
+    if item == LOOK_IN_FILES { return [cae.Action { id: "find", title: "Search Files", icon: .Line("search") }] }
     if item.starts_with("win:") {
         return [
-            cae.Action { id: "focus", title: "Switch to", icon: .Line("enter") }
-            cae.Action { id: "close", title: "Close", icon: .Line("cross"), keys: "Ctrl+D" }
+            cae.Action { id: "focus", title: "Switch to Window", icon: .Line("enter") }
+            cae.Action { id: "close", title: "Close Window", icon: .Line("cross"), keys: "Ctrl+D" }
         ]
     }
     if item.starts_with("file:") { return cae.files.Files.new(h.now, h.offset).actions(item) }
@@ -136,15 +185,15 @@ pub fn Home.actions(h: Home, item: str) -> Vec<cae.Action> {
             out.push(cae.Action { id: "open:", icon: .Line("enter"), ..x.clone() })
         }
     } else {
-        out.push(cae.Action { id: "open:", title: if item.starts_with("page:") { "Open" } else { "Open command" }, icon: .Line("enter") })
+        out.push(cae.Action { id: "open:", title: if item.starts_with("page:") { "Open" } else { "Open Command" }, icon: .Line("enter") })
     }
     let kept = h.config.favourites.contains(item)
     out.push(cae.Action { id: "favourite", title: if kept { "Remove from Favourites" } else { "Add to Favourites" }, icon: .Line("star"), keys: "Ctrl+F" })
-    out.push(cae.Action { id: "alias", title: "Use the search text as alias", icon: .Line("tag") })
+    out.push(cae.Action { id: "alias", title: "Use the Search Text as Alias", icon: .Line("tag") })
     if h.alias(item) is .Some(name) {
-        out.push(cae.Action { id: "no-alias", title: "Remove the alias $name", icon: .Line("cross") })
+        out.push(cae.Action { id: "no-alias", title: "Remove the Alias $name", icon: .Line("cross") })
     }
-    out.push(cae.Action { id: "copy", title: "Copy name", icon: .Line("copy"), keys: "Ctrl+Shift+C" })
+    out.push(cae.Action { id: "copy", title: "Copy Name", icon: .Line("copy"), keys: "Ctrl+Shift+C" })
     out
 }
 
@@ -180,14 +229,25 @@ pub fn Home.run(mut h: Home, action: str, item: str, query: str) -> cae.Effect {
             }
             return .Set { key: "search.aliases", value: cae.config.print_aliases(all) }
         }
-        "copy-answer" => return .Copy(cae.calc.plain(query))
+        "copy-answer" => {
+            h.keep_sum(query)
+            return .Copy(cae.calc.plain(query))
+        }
+        "copy-sum" | "ask-again" => {
+            let at = std.num.parse_u64(after(item, "sum:") ?? "") ?? return .None
+            if at >= h.sums.len() { return .None }
+            let q = h.sums[at].query.clone()
+            return if action == "ask-again" { .Query(q) } else { .Copy(cae.calc.plain(q)) }
+        }
         "go-on" => return .Query(cae.calc.plain(query))
         "copy-card" => {
             let card = cae.calc.answer(query) ?? return .None
             return .Copy("${card.from} = ${card.to}")
         }
+        "find" => return .Find { screen: .Files, query: query.clone() }
         "copy" => return .Copy(h.title(item))
         "focus" | "close" | "snippet:use" | "snippet:copy" => {
+            if item.starts_with("snip:") { h.opened = item.clone() }
             return .Perform { action: action.clone(), item: item.clone(), value: "" }
         }
         _ => {}

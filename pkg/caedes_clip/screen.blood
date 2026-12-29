@@ -1,11 +1,11 @@
 /// The clipboard screen: a list with a preview at the right. It holds the rows it shows and one preview.
 ///
-/// How the app uses it: `look` when it opens and when the search text or the chip changed; `select`
+/// How the app uses it: `look` when it opens and when the search text or the filter changed; `select`
 /// when the selection moved, before `detail`; then `view`. For a picture `wanted` gives the arguments for the worker
 /// that prepares it; when that worker has ended, `wanted` again and `detail`. `close` when the screen is left or the panel hides.
 namespace cae.clip
 
-/// How much text a preview shows. The pane has 14 lines.
+/// How much text a preview shows. The pane has 13 lines.
 priv const PREVIEW: u64 = 2048
 /// Prepared pictures that stay on the disk while the screen is open. Each is at most 4 bytes for a pixel.
 priv const PICTURES: u64 = 8
@@ -16,7 +16,7 @@ pub struct Clipboard {
     /// Seconds since 1970, and seconds east of UTC.
     priv now: u64
     priv offset: i32
-    priv chip: u64 = 0
+    priv filter: u64 = 0
     /// Pinned ones first, then the others, each newest first.
     priv rows: Vec<Row> = []
     priv more: bool = false
@@ -53,7 +53,7 @@ pub fn Clipboard.look(mut c: Clipboard, query: str) needs { Disk } {
 }
 
 priv fn Clipboard.fill(mut c: Clipboard, query: str) needs { Disk } fails { std.sys.IoError, cae.Failed } {
-    let (pinned, others) = search(query, if c.chip == 0 { .None } else { .Some(KINDS[c.chip - 1]) })?
+    let (pinned, others) = search(query, if c.filter == 0 { .None } else { .Some(KINDS[c.filter - 1]) })?
     c.more = pinned.more || others.more || pinned.all.len() + others.all.len() > cae.MAX_ITEMS
     c.missing = if others.cut {
         "The oldest copies were not searched."
@@ -93,26 +93,27 @@ pub fn Clipboard.select(mut c: Clipboard, item: str) needs { Disk } {
 priv fn Clipboard.describe(c: Clipboard, log: Log, r: Rec) -> cae.Detail needs { std.sys.Fs } fails { std.sys.IoError } {
     let d = cae.Detail {}
     if !r.app.is_empty() {
-        d.facts.push("From ${r.app}")
+        d.facts.push(("Source", r.app.clone()))
     }
-    let size = size_name(r.len.to_u64())
-    let whole = r.len.to_u64() <= SMALL
-    if r.kind == .Image {
-        d.facts.push("${picture_name(r.format)}, $size")
-    } else {
+    let what = match r.kind {
+        .Text => "Text"
+        .Link => "Link"
+        .Image => "Image"
+        .Files => "Files"
+    }
+    d.facts.push(("Content type", what))
+    let size = cae.size_name(r.len.to_u64())
+    if r.kind != .Image {
         let raw = log.content(r, SMALL)?
-        if r.kind == .Files {
-            let all = paths(raw)
-            let n = all.split("\n").len()
-            d.text = preview(all)
-            d.facts.push(if !whole { "Files" } else if n == 1 { "1 file" } else { "$n files" })
-        } else {
-            d.text = preview(raw)
-            let n = std.text.char_count(std.text.from_utf8_lossy(raw))
-            d.facts.push(if r.kind == .Link { "Link" } else if whole { "Text, $n character${if n == 1 { "" } else { "s" }}" } else { "Text, $size" })
+        let text = if r.kind == .Files { paths(raw) } else { std.text.from_utf8_lossy(raw) }
+        d.text = preview(text)
+        // More was not read, so it can't be counted.
+        if r.len.to_u64() <= SMALL {
+            size = if r.kind == .Files { count(text.split("\n").len(), "file") } else { count(std.text.char_count(text), "character") }
         }
     }
-    d.facts.push("Copied ${c.moment(r.time)}")
+    d.facts.push(("Size", size))
+    d.facts.push(("Copied", c.moment(r.time)))
     d
 }
 
@@ -121,7 +122,7 @@ priv fn preview(raw: [u8]) -> str {
     let out = std.bytes.Bytes.new()
     let lines: u64 = 0
     for b in raw {
-        if out.len() >= PREVIEW || lines == 14 {
+        if out.len() >= PREVIEW || lines == 13 {
             break
         }
         if b == '\t' {
@@ -136,15 +137,8 @@ priv fn preview(raw: [u8]) -> str {
     drawable(out)
 }
 
-priv fn size_name(n: u64) -> str {
-    if n < 1000 {
-        return if n == 1 { "1 byte" } else { "$n bytes" }
-    }
-    if n < 999500 {
-        return "${(n + 500) / 1000} KB"
-    }
-    let tenths = (n + 50000) / 100000
-    "${tenths / 10}.${tenths % 10} MB"
+priv fn count(n: u64, what: str) -> str {
+    if n == 1 { "1 $what" } else { "$n ${what}s" }
 }
 
 /// Days since 1970 on the user's clock.
@@ -152,10 +146,10 @@ priv fn Clipboard.day(c: Clipboard, time: u64) -> i64 {
     std.num.max(time.to_i64() + c.offset.to_i64(), 0) / 86400
 }
 
-/// `06:02`, `Yesterday, 18:40` or `12 Nov, 18:40`.
+/// `Today at 06:02`, `Yesterday at 18:40` or `12 Nov at 18:40`.
 priv fn Clipboard.moment(c: Clipboard, time: u32) -> str {
     let days = c.day(c.now) - c.day(time.to_u64())
-    "${if days == 0 { "" } else if days == 1 { "Yesterday, " } else { "${c.date(time)}, " }}${c.clock(time)}"
+    "${if days == 0 { "Today" } else if days == 1 { "Yesterday" } else { c.date(time) }} at ${c.clock(time)}"
 }
 
 priv fn Clipboard.clock(c: Clipboard, time: u32) -> str {
@@ -214,16 +208,15 @@ pub impl cae.Command for Clipboard {
                     .Image => "image"
                     .Files => "file"
                 })
-                kind: if at == 0 { "" } else if at == 3 { c.date(r.time) } else { c.clock(r.time) }
                 marks: marks(r.title, query)
             })
         }
         let n = c.rows.len()
         cae.View {
-            status: if query.trim().is_empty() { "Clipboard History" } else if n == 1 { "1 result" } else if c.more { "$n+ results" } else { "$n results" }
-            placeholder: "Search clipboard..."
-            chips: ["All", "Text", "Images", "Links", "Files"]
-            chip: c.chip
+            status: "Clipboard History"
+            placeholder: "Type to filter entries..."
+            filters: ["All Types", "Text", "Images", "Links", "Files"]
+            filter: c.filter
             sections
             detail: if n == 0 { .None } else { .Some(cae.Detail {}) }
             note: if !c.fault.is_empty() {
@@ -250,16 +243,16 @@ pub impl cae.Command for Clipboard {
         if r.kind == .Link || r.kind == .Files {
             out.push(cae.Action { id: "open", title: "Open", icon: .Line(if r.kind == .Link { "globe" } else { "folder" }), keys: "Ctrl+O" })
         }
-        out.push(cae.Action { id: "pin", title: if r.pinned { "Unpin" } else { "Pin" }, icon: .Line("pin"), keys: "Ctrl+P" })
+        out.push(cae.Action { id: "pin", title: if r.pinned { "Unpin" } else { "Pin" }, icon: .Line("pin"), keys: "Ctrl+Shift+P" })
         out.push(cae.Action { id: "delete", title: "Delete", icon: .Line("cross"), keys: "Ctrl+D", danger: true })
         out.push(cae.Action {
             id: "pause"
-            title: if c.paused { "Remember copies again" } else { "Remember nothing for now" }
+            title: if c.paused { "Remember Copies Again" } else { "Remember Nothing for Now" }
             icon: .Line(if c.paused { "check" } else { "moon" })
         })
         out.push(cae.Action {
             id: "clear"
-            title: "Delete everything not pinned"
+            title: "Delete Everything Not Pinned"
             icon: .Line("cross")
             danger: true
             confirm: .Some(cae.Confirm {
@@ -274,8 +267,8 @@ pub impl cae.Command for Clipboard {
     fn run(mut c: Clipboard, action: str, item: str, query: str) -> cae.Effect {
         let _ = query.len()
         match action {
-            "chip:0" | "chip:1" | "chip:2" | "chip:3" | "chip:4" => {
-                c.chip = action.byte(5).to_u64() - '0'
+            "filter:0" | "filter:1" | "filter:2" | "filter:3" | "filter:4" => {
+                c.filter = action.byte(7).to_u64() - '0'
                 .Refresh
             }
             "pause" => .Set { key: "clipboard.pause", value: if c.paused { "false" } else { "true" } }

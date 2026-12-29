@@ -86,7 +86,7 @@ priv fn safe(id: str) -> bool {
 }
 
 priv fn swatch(t: cae.Theme) -> cae.Swatch {
-    cae.Swatch { id: t.id.clone(), name: t.name.clone(), background: t.colors.background, selection: t.colors.selection, text: t.colors.text }
+    cae.Swatch { id: t.id.clone(), name: t.name.clone(), background: t.colors.background | BLACK, selection: t.colors.selection, text: t.colors.text }
 }
 
 /// Where theme files may be: our folders, then those of the launcher whose format we read, so that
@@ -121,32 +121,20 @@ pub fn light() -> cae.Theme {
         name: "Bone"
         dark: false
         colors: cae.Colors {
-            background: 0xfff0ebe8
-            footer: 0xffe7e0dc
-            border: 0xffcfc3be
-            separator: 0xffdad0cb
-            text: 0xff241a1b
-            muted: 0xff685a5a
-            selection: 0xffc22039
-            on_selection: 0xffffffff
-            on_selection_muted: 0xffffe3e6
-            accent: 0xffc22039
-            accent_edge: 0xffb81b34
-            brand: 0xffc91f38
-            mark: 0xffb81b34
-            mark_on_selection: 0xffffe4b0
-            danger: 0xffa31228
-            danger_button: 0xffb5182e
-            keycap: 0xffdcd2cd
-            on_keycap: 0xff3d3032
-            chip: 0xffe4dbd7
-            surface: 0xfff9f6f4
-            surface_border: 0xffc4b4af
-            button: 0xffdfd5d0
-            track: 0xffcfc3be
-            switch_off: 0xff93827f
-            knob: 0xffffffff
-            scrim: 0x66000000
+            background: 0xccfff7f5
+            border: 0xb3ffffff
+            top_edge: 0xb3ffffff
+            separator: 0x29600c1c
+            text: 0xff2b1116
+            muted: 0xff5e3a40
+            mark: 0xffa3122a
+            danger: 0xffa3122a
+            button: 0x21780c20
+            field: 0x17780c20
+            outline: 0x4d780c20
+            menu: 0xf2fff4f2
+            dialog: 0xf7fff4f2
+            scrim: 0x73402024
             dim: 0x40000000
         }
     }
@@ -169,45 +157,95 @@ priv fn build(id: str, move family: Vec<Palette>) -> cae.Theme fails { cae.Faile
     let dark = family[0].dark
     let background = look_up(family, "core.background")? | BLACK
     let text = readable(solid(family, "text.default", background)?, [(background, TEXT)])
-    let selection = solid(family, "list.item.selection.background", background)?
+    let field = calm(solid(family, "input.background", background)?, background, text)
+    let button = calm(solid(family, "grid.item.background", background)?, background, text)
     let footer = calm(solid(family, "main_window.footer.background", background)?, background, text)
     let muted = readable(solid(family, "text.muted", background)?, [(background, TEXT), (footer, TEXT)])
-    let surface = calm(solid(family, "input.background", background)?, background, text)
-    let keycap = mix(text, background, 130)
-    let button = calm(solid(family, "grid.item.background", background)?, background, text)
+    let selection = solid(family, "list.item.selection.background", background)?
+    let on_selection = readable(solid(family, "list.item.selection.foreground", background)?, [(selection, TEXT)])
+    // The bead gets no lighter than what its text was chosen for.
+    let deep = if contrast(on_selection, BLACK) > contrast(on_selection, WHITE) { BLACK } else { WHITE }
     let accent = solid(family, "core.accent", background)?
+    let mark = readable(accent, [(background, TEXT)])
     cae.Theme {
         id: id.clone()
         name: family[0].name.clone()
         dark
         colors: cae.Colors {
-            background
-            footer
+            background: background & 0xffffff | GLASS_SUBTLE
             border: solid(family, "main_window.border", background)?
+            top_edge: if dark { 0x33ffffff } else { 0xb3ffffff }
             separator: mix(solid(family, "core.border", background)?, background, 700)
             text
             muted
-            selection
-            on_selection: readable(solid(family, "list.item.selection.foreground", background)?, [(selection, TEXT)])
-            on_selection_muted: readable(solid(family, "list.item.selection.secondary_foreground", background)?, [(selection, TEXT)])
-            accent: readable(accent, [(WHITE, SHAPE)])
-            accent_edge: readable(accent, [(background, SHAPE)])
-            brand: readable(cae.Colors {}.brand, [(background, SHAPE)])
-            mark: readable(accent, [(background, TEXT)])
-            mark_on_selection: readable(accent, [(selection, TEXT)])
-            danger: readable(solid(family, "text.danger", background)?, [(background, TEXT), (surface, TEXT)])
-            danger_button: readable(solid(family, "accents.red", background)?, [(WHITE, TEXT)])
-            keycap
-            on_keycap: readable(mix(text, background, 850), [(keycap, TEXT)])
-            chip: calm(solid(family, "input.background", background)?, background, muted)
-            surface
-            surface_border: solid(family, "input.border", background)?
+            mark
+            danger: readable(solid(family, "text.danger", background)?, [(background, TEXT)])
             button
-            track: mix(text, background, 200)
-            switch_off: readable(mix(text, background, 250), [(WHITE, SHAPE)])
-            knob: WHITE
+            field
+            outline: solid(family, "input.border", background)?
+            menu: background & 0xffffff | 0xf2000000
+            dialog: background & 0xffffff | 0xf7000000
+            selection
+            selection_mid: mix(deep, selection, 120)
+            selection_end: mix(deep, selection, 60)
+            shine: 0x40ffffff
+            shine_end: 0x14ffffff
+            on_selection
+            on_selection_muted: readable(solid(family, "list.item.selection.secondary_foreground", background)?, [(selection, TEXT)])
+            footer: footer & 0xffffff | 0xe6000000
+            footer_end: footer & 0xffffff | 0xf2000000
+            surface: mark & 0xffffff | 0x99000000
+            on_footer: text
+            cap: text & 0xffffff | 0x1f000000
+            brand: readable(cae.Colors {}.brand, [(background, SHAPE)])
             scrim: if dark { 0x8c000000 } else { 0x66000000 }
             dim: look_up(family, "main_window.dim")?
         }
     }
+}
+
+priv const GLASS_SUBTLE: u32 = 0xcc000000
+priv const GLASS_CLEAR: u32 = 0xc2000000
+
+/// The theme as it is drawn on this glass. Where text could not be read over a white or a black window behind
+/// the panel, there is less glass.
+pub fn on_glass(t: cae.Theme, glass: cae.Glass) -> cae.Theme {
+    let c = t.colors
+    let rgb = c.background & 0xffffff
+    if glass == .Off {
+        let ours = built_in(t.id) is .Some(_)
+        c.background = if ours && t.dark { 0xff170b0e } else { rgb | BLACK }
+        c.border = if !ours { c.border } else if t.dark { 0xff4b2a31 } else { 0xffd9c3c1 }
+        c.top_edge = 0
+        c.footer = if !ours { cae.lay(c.footer, c.background) } else if t.dark { 0xff2a1015 } else { 0xfff3e2df }
+        c.footer_end = c.footer
+        c.surface = c.separator
+        c.on_footer = c.text
+        return cae.Theme { id: t.id.clone(), name: t.name.clone(), dark: t.dark, colors: c, metrics: cae.Metrics { climb: 0, ..t.metrics } }
+    }
+    c.background = rgb | if glass == .Clear { GLASS_CLEAR } else { GLASS_SUBTLE }
+    while c.background >> 24 < 255 && worst(c) < TEXT {
+        c.background += 0x01000000
+    }
+    cae.Theme { id: t.id.clone(), name: t.name.clone(), dark: t.dark, colors: c, metrics: t.metrics }
+}
+
+/// The least contrast of any text with what it stands on, over pure white and pure black behind the glass.
+pub fn worst(c: cae.Colors) -> f64 {
+    let out: f64 = 21.0
+    for behind in [WHITE, BLACK] {
+        let panel = cae.lay(c.background, behind)
+        let pool = cae.lay(cae.blend(c.footer_end, c.footer, 500) & 0xffffff | (((c.footer >> 24) + (c.footer_end >> 24)) / 2 << 24), panel)
+        for (ink, back) in [
+            (c.text, panel), (c.muted, panel), (c.mark, panel), (c.danger, panel)
+            (c.text, cae.lay(c.field, panel)), (c.text, cae.lay(c.button, panel))
+            (c.on_footer, pool), (c.on_footer, cae.lay(c.cap, pool))
+            (c.text, cae.lay(c.menu, behind)), (c.muted, cae.lay(c.menu, behind)), (c.danger, cae.lay(c.menu, behind))
+            (c.text, cae.lay(c.dialog, behind))
+            (c.on_selection, c.selection), (c.on_selection_muted, c.selection), (c.on_selection, c.selection_mid)
+        ] {
+            out = std.f64.min(out, contrast(ink, back))
+        }
+    }
+    out
 }

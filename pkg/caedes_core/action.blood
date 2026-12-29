@@ -17,6 +17,8 @@ pub struct Confirm {
     pub body: str
     /// The button that goes ahead, such as `Shut down`.
     pub ok: str
+    /// Shown above the question; the panel puts the action's own here if there is none.
+    pub icon: Icon = .None
 }
 
 /// One entry of the Actions menu. The first action is the one Enter runs.
@@ -86,6 +88,8 @@ pub enum Effect {
     /// Go back one screen.
     Back
     Open(Screen)
+    /// Open a screen and look for this there.
+    Find { screen: Screen, query: str }
     Run(Launch)
     /// Open a web address, file or folder with its default program.
     OpenUri(str)

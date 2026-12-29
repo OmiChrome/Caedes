@@ -21,14 +21,19 @@ pub const OP_TEXT: u32 = 3
 pub const OP_PATH: u32 = 4
 pub const OP_IMAGE: u32 = 5
 pub const OP_CLIP: u32 = 6
+pub const OP_SHINE: u32 = 7
+pub const OP_POOL: u32 = 8
 
 /// One drawing step. `a` and `b` depend on `kind`:
-/// - fill: `a` corner radius, `b` size of the cut top-right corner
+/// - fill: `a` corner radius. With `color2` it shades from `color` down to that, by way of `mask` at 60 percent
 /// - stroke: `a` radius, `b` line width in 1/64 px
 /// - text: `x` left edge, `y` baseline, `w` most width before `...` (0: no limit), `a` size in
 ///   1/64 px, `b` face (0 regular, 1 medium, 2 bold); `mask` letters use `color2`
 /// - path: a 24-unit line icon scaled to `w`, `b` line width in 1/64 px (0: filled)
 /// - image: pixels at byte `from` of picture file `a`, `w` by `h`, premultiplied
+/// - shine: a line of light on the upper edge of a fill, `b` pixels thick; on its lower edge if `b` is negative
+/// - pool: the bottom bar. `a` and `b` are the width and height of the curve at its sides, `from` the radius of the
+///   lower corners; with `len` only its surface, a line of that width in 1/64 px
 /// - clip: later steps stay inside this rectangle; a zero `w` lifts it
 @repr(C) @derive(Copy, Eq)
 pub struct Op {
@@ -52,13 +57,16 @@ pub enum Target {
     /// Item `at` counted across sections.
     Item { at: u64 }
     Action { at: u64 }
-    Chip { at: u64 }
+    /// The filter menu's button.
+    Filter
     Tab { at: u64 }
     /// Form row, and which part of it for a choice or swatch.
     Row { at: u64, part: u64 }
     Back
     Primary
     ActionsButton
+    /// Compact mode: show the list as well.
+    More
     Ok
     Cancel
     /// Inside the panel, on nothing.

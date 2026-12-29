@@ -2,7 +2,7 @@
 /// src/server/src/services/root-item-manager by the Vicinae contributors, GPL-3.0.
 namespace cae.search
 
-/// Entries in `Most used`.
+/// Entries in `Suggestions`.
 priv const MOST_USED: u64 = 8
 /// What a match in the title, the keywords or the subtitle counts for, in percent.
 priv const TITLE: i64 = 100
@@ -18,9 +18,9 @@ priv const NEAR: i64 = 20000
 priv const ALIAS: i64 = 1000000
 
 /// Sections for root search, best first, at most `cae.MAX_ITEMS` items.
-/// Empty query: Favourites, then Most used, then the rest by kind and title. Otherwise the matches, grouped
-/// by kind: the group with the best match comes first, and an alias that equals the query beats
-/// everything. `now` is seconds since 1970. Hidden entries never show.
+/// Empty query: Favourites, then Suggestions from what was used most, then the rest by kind and title. One
+/// letter: the matches grouped by kind, the group with the best match first. More: one list, best first.
+/// An alias that equals the query beats everything. `now` is seconds since 1970. Hidden entries never show.
 pub fn root(entries: Vec<cae.Entry>, uses: Vec<cae.Use>, config: cae.Config, query: str, now: u64) -> Vec<cae.Section> {
     let hidden: Set<str> = Set.new()
     for id in config.hidden {
@@ -58,7 +58,7 @@ priv fn put(mut out: Vec<cae.Section>, move it: cae.Item) {
         "Application" => "Applications"
         "Command" => "Commands"
         "Window" => "Open windows"
-        "Settings" => "System Settings"
+        "Settings Page" => "System Settings"
         _ => it.kind.clone()
     }
     for s in mut out {
@@ -98,7 +98,7 @@ priv fn home(entries: Vec<cae.Entry>, uses: Vec<cae.Use>, c: cae.Config, hidden:
     }
     sort(mut ranked, entries)
     ranked.truncate(std.num.min(MOST_USED, cae.MAX_ITEMS - favourites.items.len()))
-    let often = cae.Section { title: "Most used", items: [] }
+    let often = cae.Section { title: "Suggestions", items: [] }
     for h in ranked {
         let _ = places.remove(entries[h.at].id)
         often.items.push(item(entries[h.at], c, 0))
@@ -108,7 +108,7 @@ priv fn home(entries: Vec<cae.Entry>, uses: Vec<cae.Use>, c: cae.Config, hidden:
     for i in 0..entries.len() {
         let e: view cae.Entry = entries[i]
         // Windows and settings pages would bury the rest: typing finds them.
-        if places.get_cloned(e.id) != .Some(i) || e.kind == "Window" || e.kind == "Settings" {
+        if places.get_cloned(e.id) != .Some(i) || e.kind == "Window" || e.kind == "Settings Page" {
             continue
         }
         if e.kind == "Application" { apps.push(i) } else { others.push(i) }
@@ -278,6 +278,9 @@ priv fn find(entries: Vec<cae.Entry>, uses: Vec<cae.Use>, c: cae.Config, hidden:
     }
     sort(mut hits, entries)
     hits.truncate(cae.MAX_ITEMS)
+    if std.text.char_count(typed) > 1 && !hits.is_empty() {
+        return [cae.Section { title: "Results", items: [item(entries[h.at], c, h.marks) for h in hits] }]
+    }
     let out: Vec<cae.Section> = []
     for h in hits {
         put(mut out, item(entries[h.at], c, h.marks))

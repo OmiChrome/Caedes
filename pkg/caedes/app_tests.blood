@@ -56,12 +56,13 @@ test "power asks first, and a held Enter does not answer" {
 test "reopening soon shows the same search and item, later Home afresh" {
     provide { Fake } {
         let a = opened()?
-        press(mut a, ["Down", "Down"])
+        // Below our two favourites.
+        press(mut a, ["Down", "Down", "Down", "Down"])
         assert a.panel.selected() == "app:gamma.desktop"
         press(mut a, ["Enter"])
         a.show(3)?
         // It has moved up, being used.
-        assert a.panel.selected() == "app:gamma.desktop" && a.panel.ui.at == 0
+        assert a.panel.selected() == "app:gamma.desktop" && a.panel.ui.at == 2
         press(mut a, ["A", "Down"])
         a.hide(1000000000)
         a.show(2000000000)?
@@ -69,6 +70,26 @@ test "reopening soon shows the same search and item, later Home afresh" {
         a.hide(3000000000)
         a.show(93000000000)?
         assert a.panel.ui.query == "" && a.panel.ui.at == 0
+    }
+}
+
+test "one letter counts as one in every alphabet, and a long filter menu can be reached to its end" {
+    provide { Fake } {
+        let a = opened()?
+        for text in ["a", "é", "м", "😀"] {
+            a.panel.ui.query = ""
+            a.event(cae.Event.Key { key: "A", text: text.clone(), mods: cae.Mods {}, held: false }, 1)
+            // The row for searching elsewhere comes with the second letter.
+            assert a.panel.view.sections.all({ s => !s.title.starts_with("Use ") })
+        }
+        a.visit(.Emoji, 1)?
+        let last = a.panel.view.filters.len() - 1
+        filter_menu(mut a.panel)
+        assert last == 9 && a.panel.ui.menu_top == 0
+        a.event(.Scroll { dy: 440 }, 1)
+        assert a.panel.ui.menu_top == last + 1 - cae.render.MENU_ROWS && a.panel.ui.menu_at == a.panel.ui.menu_top
+        press(mut a, ["Up", "Up", "Up"])
+        assert a.panel.ui.menu_at == last && a.panel.ui.menu_top == 2
     }
 }
 
@@ -86,8 +107,8 @@ test "a bus that never lets us in is given up" {
 test "clicks reach what they land on" {
     provide { Fake } {
         let a = opened()?
-        // The third row, at scale 1: header 61, section 32, two rows of 40.
-        a.event(.Click { x: 100, y: 61 + 32 + 90 }, 1)
+        // The third application, at scale 1: header 67, two headings of 34, four rows of 52.
+        a.event(.Click { x: 100, y: 67 + 2 * 34 + 4 * 52 + 26 }, 1)
         assert cae.Seen.seen() == ["start gamma --open"]
     }
 }

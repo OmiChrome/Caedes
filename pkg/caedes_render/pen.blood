@@ -3,13 +3,13 @@ namespace cae.render
 
 priv const REGULAR: i32 = 0
 priv const MEDIUM: i32 = 1
-priv const BOLD: i32 = 2
+priv const SEMIBOLD: i32 = 2
 
 /// Draws in design units onto a frame of real pixels.
 priv struct Pen {
     f: cae.Frame
+    /// Real pixels per design unit, in 12000ths: the screen's scale and the text size setting.
     scale: i32
-    percent: i32
     c: cae.Colors
     m: cae.Metrics
 }
@@ -22,12 +22,17 @@ priv struct Style {
     color: u32
 }
 
+/// Design units in real pixels; `scale` is in 12000ths.
+pub fn real(v: i32, scale: i32) -> i32 {
+    ((v.to_i64() * scale.to_i64() + 6000) / 12000).to_i32()
+}
+
 priv fn px(p: Pen, v: i32) -> i32 {
-    (v * p.scale + 60) / 120
+    real(v, p.scale)
 }
 
 priv fn size64(p: Pen, size: i32) -> i32 {
-    size * 64 * p.scale / 120 * p.percent / 100
+    (size.to_i64() * 64 * p.scale.to_i64() / 12000).to_i32()
 }
 
 /// A side of 0 becomes one real pixel.
@@ -48,24 +53,40 @@ priv fn fill(mut p: Pen, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32
     shape(mut p, cae.OP_FILL, r, a, 0, color)
 }
 
-/// The selection: rounded, with our cut corner.
-priv fn select(mut p: Pen, x: i32, y: i32, w: i32, h: i32) {
+/// Shaded from `top` to `end`.
+priv fn shaded(mut p: Pen, x: i32, y: i32, w: i32, h: i32, radius: i32, top: u32, mid: u32, end: u32) {
     let r = rect(p, x, y, w, h)
-    let a = px(p, p.m.row_radius)
-    let b = px(p, p.m.cut)
-    shape(mut p, cae.OP_FILL, r, a, b, p.c.selection)
+    p.f.ops.push(cae.Op { kind: cae.OP_FILL, x: r.x, y: r.y, w: r.w, h: r.h, a: px(p, radius), color: top, color2: end, mask: mid.to_u64() })
 }
 
+/// Light on the upper edge of a shape, or on its lower one.
+priv fn shine(mut p: Pen, x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32, below: bool) {
+    let r = rect(p, x, y, w, h)
+    let a = px(p, radius)
+    let line = std.num.max(px(p, 1), 1)
+    shape(mut p, cae.OP_SHINE, r, a, if below { 0 - line } else { line }, color)
+}
+
+/// The selection: a bead of blood.
+priv fn bead(mut p: Pen, x: i32, y: i32, w: i32, h: i32, radius: i32) {
+    shaded(mut p, x, y, w, h, radius, p.c.selection, p.c.selection_mid, p.c.selection_end)
+    shine(mut p, x, y, w, h, radius, p.c.shine, false)
+    shine(mut p, x, y, w, h, radius, p.c.shine_end, true)
+}
+
+/// A line around a shape, 1 design unit thick unless `line` says otherwise.
 priv fn stroke(mut p: Pen, x: i32, y: i32, w: i32, h: i32, radius: i32, line: i32, color: u32) {
     let r = rect(p, x, y, w, h)
     let a = px(p, radius)
-    shape(mut p, cae.OP_STROKE, r, a, line * 64, color)
+    let b = std.num.max(px(p, line), 1) * 64
+    shape(mut p, cae.OP_STROKE, r, a, b, color)
 }
 
-/// The back of the menu and of the dialog.
-priv fn card(mut p: Pen, x: i32, y: i32, w: i32, h: i32) {
-    fill(mut p, x, y, w, h, 10, p.c.surface)
-    stroke(mut p, x, y, w, h, 10, 1, p.c.surface_border)
+/// The back of a menu or a question.
+priv fn card(mut p: Pen, x: i32, y: i32, w: i32, h: i32, back: u32) {
+    fill(mut p, x, y, w, h, 12, back)
+    stroke(mut p, x, y, w, h, 12, 1, p.c.border)
+    shine(mut p, x, y, w, h, 12, p.c.top_edge, false)
     hit(mut p, x, y, w, h, .Panel)
 }
 
@@ -86,7 +107,7 @@ priv fn hit(mut p: Pen, x: i32, y: i32, w: i32, h: i32, target: cae.Target) {
 /// Width in design units, rounded up.
 priv fn width(p: Pen, s: str, st: Style) -> i32 needs { cae.Shell } {
     if s.is_empty() { return 0 }
-    (cae.Shell.measure(s, size64(p, st.size), st.face) * 120 + p.scale - 1) / p.scale
+    ((cae.Shell.measure(s, size64(p, st.size), st.face).to_i64() * 12000 + p.scale.to_i64() - 1) / p.scale.to_i64()).to_i32()
 }
 
 /// One line of text centred on `cy`, at most `most` wide (0: no limit). `x` is its left edge.
@@ -163,42 +184,55 @@ priv fn glyph_at(mut p: Pen, name: str, cx: i32, cy: i32, size: i32, color: u32)
     let w = px(p, size)
     let from = p.f.text.len()
     p.f.text.push_str(path)
-    let b = match name {
-        "drop" => 0
-        "slash" => w * 64 * 26 / 240
-        // 1.6 units thick at any size.
-        _ => w * 64 * 16 / 240
-    }
+    // 1.7 units thick at any size.
+    let b = if name == "drop" { 0 } else { w * 64 * 17 / 240 }
     p.f.ops.push(cae.Op { kind: cae.OP_PATH, x: px(p, cx) - w / 2, y: px(p, cy) - w / 2, w, b, color, len: path.len().to_u32(), from })
 }
 
-/// Our mark: a drop, cut once.
-priv fn brand(mut p: Pen, cx: i32, cy: i32, size: i32, behind: u32) {
-    glyph_at(mut p, "drop", cx, cy, size, p.c.brand)
-    glyph_at(mut p, "slash", cx, cy, size, behind)
+/// An icon as it stands in a row: our own ones on a small coloured tile.
+priv fn icon(mut p: Pen, i: cae.Icon, cx: i32, cy: i32, size: i32) needs { cae.Shell, Icons } {
+    let name = match i {
+        .None => return
+        .Line(name) => name.clone()
+        .Theme(name) => {
+            let w = px(p, size)
+            if size == p.m.icon && Icons.find(name, w) is .Some(from) {
+                p.f.ops.push(cae.Op { kind: cae.OP_IMAGE, x: px(p, cx) - w / 2, y: px(p, cy) - w / 2, w, h: w, from })
+                return
+            }
+            // Not drawn yet.
+            "windows"
+        }
+        .Text(s) => {
+            centred(mut p, s, cx, cy, 0, Style { size: size * 5 / 6, color: p.c.text })
+            return
+        }
+    }
+    let (x, y, round) = (cx - size / 2, cy - size / 2, size / 5)
+    let base = tint(name)
+    shaded(mut p, x, y, size, size, round, cae.blend(0xffffffff, base, 80), 0, cae.blend(0xff000000, base, 120))
+    shine(mut p, x, y, size, size, round, 0x59ffffff, false)
+    glyph_at(mut p, name, cx, cy, size * 6 / 10, 0xffffffff)
 }
 
-priv fn icon(mut p: Pen, i: cae.Icon, cx: i32, cy: i32, size: i32, color: u32) needs { cae.Shell, Icons } {
-    match i {
-        .None => {}
-        .Line(name) => glyph_at(mut p, name, cx, cy, size, color)
-        .Theme(name) => {
-            let w = px(p, size + 4)
-            if Icons.find(name, w) is .Some(from) {
-                p.f.ops.push(cae.Op { kind: cae.OP_IMAGE, x: px(p, cx) - w / 2, y: px(p, cy) - w / 2, w, h: w, from })
-            } else {
-                glyph_at(mut p, "windows", cx, cy, size, color)
-            }
-        }
-        .Text(s) => centred(mut p, s, cx, cy, 0, Style { size, color })
+/// The colour of a tile, by what stands on it.
+priv fn tint(name: str) -> u32 {
+    match name {
+        "clipboard" | "power" | "cross" | "drop" => 0xff9c1c34
+        "globe" | "restart" | "logout" => 0xff9a3f4c
+        "windows" | "file" | "folder" | "link" | "keyboard" | "sound" | "gear" => 0xff3f638c
+        "image" | "check" => 0xff2e6b7d
+        "moon" | "calculator" | "shield" => 0xff566a80
+        "smile" | "star" | "brush" => 0xff93703f
+        _ => 0xff5e4a50
     }
 }
 
 /// Key caps for a shortcut, ending at `right`. Returns their left edge.
-priv fn caps(mut p: Pen, keys: str, right: i32, cy: i32) -> i32 needs { cae.Shell } {
-    let st = Style { size: p.m.text_cap, color: p.c.on_keycap }
+priv fn caps(mut p: Pen, keys: str, right: i32, cy: i32, color: u32) -> i32 needs { cae.Shell } {
+    let st = Style { size: p.m.text_small, color }
     let parts = keys.split("+")
-    let x = right + 8
+    let x = right + 6
     let i = parts.len()
     while i > 0 {
         i -= 1
@@ -207,14 +241,15 @@ priv fn caps(mut p: Pen, keys: str, right: i32, cy: i32) -> i32 needs { cae.Shel
             "Shift" => "shift"
             _ => ""
         }
-        let inner = if picture.is_empty() { width(p, parts[i], st) } else { 10 }
-        let w = std.num.max(inner + 10, 20)
-        x -= w + 8
-        fill(mut p, x, cy - 10, w, 20, 5, p.c.keycap)
+        let inner = if picture.is_empty() { width(p, parts[i], st) } else { 12 }
+        let w = std.num.max(inner + 10, 26)
+        x -= w + 6
+        // Dark letters stand on something light, where the cap of the red bar would not show.
+        fill(mut p, x, cy - 12, w, 24, 6, if color & 0xff < 128 { p.c.button } else { p.c.cap })
         if picture.is_empty() {
             text(mut p, parts[i], x + (w - inner) / 2, cy, 0, st)
         } else {
-            glyph_at(mut p, picture, x + w / 2, cy, 12, p.c.on_keycap)
+            glyph_at(mut p, picture, x + w / 2, cy, 18, color)
         }
     }
     x
