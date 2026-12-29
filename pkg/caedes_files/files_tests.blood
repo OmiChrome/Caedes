@@ -3,7 +3,8 @@ namespace cae.files
 
 /// A temporary folder with a home folder in it that has these files, and the index and the history beside it.
 priv fn place(files: Vec<str>) -> str needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
-    let t = std.test.TempDir.new_in("/tmp", "caedes-files")?.keep()
+    // In memory: the index is saved safely some hundred times below, and a slow disk needs half a minute for that.
+    let t = std.test.TempDir.new_in("/dev/shm", "caedes-files")?.keep()
     std.sys.Env.Test.set("HOME", "$t/house")
     std.sys.Env.Test.set("XDG_CACHE_HOME", "$t/cache")
     std.sys.Env.Test.set("XDG_DATA_HOME", "$t/data")

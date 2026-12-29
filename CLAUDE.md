@@ -27,7 +27,7 @@ A screen returns a `View`, takes a key, and answers with an `Effect`; only `pkg/
 - `tools/ci.sh` is the full gate. It must pass before any push
 
 - `tools/setup.sh` prepares a throwaway machine. On a person's own computer ask first: it installs system packages and replaces `/opt/blood` and `/opt/ref`
-- `tools/package.sh` makes the Arch package, `tools/appimage.sh` the AppImage
+- `tools/package.sh` makes the Arch package, `tools/appimage.sh` the AppImage, `tools/distros.sh` opens it on four distributions
 
 ## Rules that are never traded away
 1. **No stubs passed off as done.** Unfinished code fails with a named error, and FINDINGS says so.

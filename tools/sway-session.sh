@@ -14,4 +14,4 @@ exec dbus-run-session -- bash -c '
     s=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -type s -name "wayland-*" -printf "%f\n" | head -1); [ -n "$s" ] && break; sleep 0.05
   done
   [ -n "${s:-}" ] || { cat "$XDG_RUNTIME_DIR/sway.log" >&2; exit 90; }
-  export WAYLAND_DISPLAY=$s; sleep 0.3; "$@"' "$conf" "$@"
+  export WAYLAND_DISPLAY=$s; sleep 0.3; export SWAYSOCK; SWAYSOCK=$(find "$XDG_RUNTIME_DIR" -maxdepth 1 -name "sway-ipc.*" | head -1); "$@"' "$conf" "$@"

@@ -5,7 +5,7 @@
 export OUT=$HOME/out INVOCATION_ID=ours XDG_ACTIVATION_TOKEN=old
 apps=$XDG_DATA_DIRS/applications; mkdir -p "$HOME/work dir" "$HOME/bin" "$XDG_CONFIG_HOME"
 export PATH=$HOME/bin:$PATH
-# The harmless program: writes down how it was started, and stays for a while.
+# The harmless program: writes down how it was started, and stays until the test ends it.
 cat >"$HOME/bin/test prog" <<'P'
 #!/usr/bin/env -S python3 -IS
 import os, sys, time
@@ -17,7 +17,7 @@ env = lambda name: os.environ.get(name, "")
 said += [f"dir {os.getcwd()}", f"token {env('XDG_ACTIVATION_TOKEN')} {env('DESKTOP_STARTUP_ID')}", f"invocation <{env('INVOCATION_ID')}>"]
 said += [l.strip().replace("\t", " ") for l in open("/proc/self/status") if l[:6] in ("SigBlk", "SigIgn")]
 said += [f"pid {os.getpid()}", f"session {os.getsid(0)}"]
-open(env("OUT") + ".part", "w").write("\n".join(said) + "\n"); os.rename(env("OUT") + ".part", env("OUT")); time.sleep(20)
+open(env("OUT") + ".part", "w").write("\n".join(said) + "\n"); os.rename(env("OUT") + ".part", env("OUT")); time.sleep(600)
 P
 chmod +x "$HOME/bin/test prog"; cp "$HOME/bin/test prog" "$HOME/bin/faketerm"
 printf '[General]\nTerminalApplication=faketerm --new\n' >"$XDG_CONFIG_HOME/kdeglobals"
@@ -34,11 +34,12 @@ P
 printf 'Terminal=true\nExec=top "a b"\n' | entry Term "Zebra monitor"
 printf 'Exec=broken\n' | entry Broken "Quagga"
 printf '#!/bin/sh\nexit 0\n' >"$HOME/bin/top"; chmod +x "$HOME/bin/top"
-# A listening socket stands in for systemd and a slow `busctl` for its answer.
+# A listening socket stands in for systemd, and a `busctl` that never ends for its answer. It notes the time
+# while it lives: that shows how long we waited for it, however slowly this machine starts programs.
 mkdir -p "$XDG_RUNTIME_DIR/systemd"
-python3 -c 'import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(20); time.sleep(60)' "$XDG_RUNTIME_DIR/systemd/private" &
-printf '#!/bin/sh\necho "$@" >"%s/bus"\nexec sleep 9\n' "$HOME" >"$HOME/bin/busctl"; chmod +x "$HOME/bin/busctl"
-wrote() { local i; for i in $(seq 100); do [ -e "$OUT" ] && return; sleep 0.02; done; fail "the program did not run"; }
+python3 -c 'import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(20); time.sleep(600)' "$XDG_RUNTIME_DIR/systemd/private" &
+printf '#!/bin/sh\necho "$@" >>"%s/bus"\nwhile :; do read -r t _ </proc/uptime; echo "$t" >>"%s/waited"; sleep 0.02; done\n' "$HOME" "$HOME" >"$HOME/bin/busctl"; chmod +x "$HOME/bin/busctl"
+wrote() { local i; for i in $(seq 1000); do [ -e "$OUT" ] && return; sleep 0.02; done; fail "the program did not run"; }
 has() { grep -Fxq -- "$1" "$OUT" || fail "missing '$1' in: $(cat "$OUT")"; }
 find_it() { rm -f "$OUT"; "$bin" show; expect shown 1; key ctrl+u; typed "$1"; expect item "app:org.test.$2.desktop"; }
 
@@ -53,6 +54,7 @@ has "SigBlk: 0000000000000000"; has "SigIgn: 0000000001001000" # the two that Py
 app=$(sed -n 's/^pid //p' "$OUT")
 [ "$(sed -n 's/^session //p' "$OUT")" != "$(ps -o sid= -p "$pid" | tr -d ' ')" ] || fail "still in our session"
 [ "$(ps -o ppid= -p "$app" | tr -d ' ')" != "$pid" ] || fail "still our child"
+awk 'NR == 1 {a = $1} {b = $1} END {exit !(NR && b - a < 0.9)}' "$HOME/waited" || fail "waited for systemd: $(sed -n '1p;$p' "$HOME/waited")"
 grep -q 'StartTransientUnit ssa(sv)a(sa(sv)) app-caedes-org.test.Exam-[0-9a-f]*.scope fail 3 PIDs au 1 [0-9]* Slice s app.slice' "$HOME/bus" || fail "systemd call: $(cat "$HOME/bus")"
 
 find_it prufung Exam; key ctrl+b down; expect menu Other; key return; wrote; has "arg <action>"
