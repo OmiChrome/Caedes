@@ -19,7 +19,7 @@ own=13
 # Wait up to 3 s for a line of `caedes state`.
 expect() { local i v; for i in $(seq 150); do v=$(get "$1"); [ "$v" = "$2" ] && return 0; sleep 0.02; done; fail "$1 is '$v', not '$2'"; }
 # Save the picture of the panel. SHOTS=dir picks another folder.
-shot() { mkdir -p "${SHOTS:=out/shots}"; sleep 0.15; tools/test/shot.py "$pid" "$(get scale)" "$(get buffer)" "$SHOTS/$1.png"; }
+shot() { mkdir -p "${SHOTS:=out/shots}"; sleep 0.15; tools/test/shot.py "$pid" "$(get size)" "$(get buffer)" "$SHOTS/$1.png"; }
 # Kill KWin and start it again on the same socket, as after a crash. Sets `kwin`.
 restart_kwin() {
   local old i; old=$(pgrep -x kwin_wayland || true); [ -z "$old" ] || kill -KILL "$old"; wait "${kwin:-}" 2>/dev/null || true

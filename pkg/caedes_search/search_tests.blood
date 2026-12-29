@@ -86,15 +86,18 @@ test "ref: other alphabets are spelled out" {
     assert !finds("Telegram", "ьъ")
 }
 
-test "an alias that is typed out comes first, and its section too" {
+test "an alias that is typed out comes first" {
     let c = cae.Config { aliases: [cae.Alias { item: "cmd:Processes", name: "Fire" }, cae.Alias { item: "cmd:Processes", name: "ps" }] }
     let list: Vec<cae.Entry> = [app("Firefox"), app("Firewall"), cmd("Processes"), cmd("Fire Drill")]
     let uses: Vec<cae.Use> = [cae.Use { id: "app:Firefox", count: 9000, last: NOW }]
     let s = root(list, uses, c, " fire ", NOW)
-    assert heads(s) == ["Commands", "Applications"]
-    assert titles(s) == ["Processes", "Fire Drill", "Firefox", "Firewall"]
+    assert heads(s) == ["Results"]
+    assert titles(s) == ["Processes", "Firefox", "Fire Drill", "Firewall"]
     assert s[0].items[0].alias == "Fire"
     assert s[0].items[1].alias == ""
+    // With one letter they stay sorted by kind.
+    let one = root(list, uses, cae.Config { aliases: [cae.Alias { item: "cmd:Processes", name: "f" }] }, "f", NOW)
+    assert heads(one) == ["Commands", "Applications"] && titles(one) == ["Processes", "Fire Drill", "Firefox", "Firewall"]
     // The second alias of an entry works too.
     assert titles(root(list, [], c, "PS", NOW))[0] == "Processes"
     // Part of an alias finds the entry like its title would.

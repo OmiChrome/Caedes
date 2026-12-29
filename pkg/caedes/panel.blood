@@ -14,17 +14,22 @@ pub struct Panel {
     pub metrics: cae.Metrics = cae.Metrics {}
     /// Shown in place of `cae.USE`.
     pub use_title: str = "Copy"
+    /// The list was asked for in compact mode.
+    pub open: bool = false
     /// The action a dialog is asking about.
     priv asking: str = ""
     /// The item the menu or the dialog is about.
     priv about: str = ""
     /// Real pixels scrolled but not yet a whole design unit.
     priv spare: i32 = 0
+    /// The same for the open menu.
+    priv menu_spare: i32 = 0
 }
 
 /// Start a screen afresh.
 pub fn Panel.reset(mut p: Panel) {
     p.ui = cae.render.Ui { text_percent: p.ui.text_percent }
+    p.open = false
 }
 
 /// Drop everything that is only needed while the panel shows.
@@ -84,7 +89,8 @@ priv fn Panel.look_at(mut p: Panel, mut c: Deck) needs { cae.Disk } {
     }
     // A grid shows no titles, so the footer names the cell.
     if p.view.columns > 0 && p.view.item(p.ui.at) is .Some(it) {
-        p.view.status = it.title.clone()
+        let n = it.title.floor_char_boundary(std.num.min(it.title.len(), 1))
+        p.view.status = "${it.title[0..n].upper()}${it.title[n..it.title.len()]}"
     }
 }
 
@@ -123,10 +129,20 @@ pub fn Panel.type_in(mut p: Panel, mut c: Deck, text: str) needs { cae.Disk } {
 
 /// Ask before `action` runs on `item`.
 pub fn Panel.question(mut p: Panel, action: str, item: str, q: cae.Confirm) {
-    p.ui.ask = .Some(q.clone())
+    let icon = if q.icon is .None { p.icon_of(item) } else { q.icon.clone() }
+    p.ui.ask = .Some(cae.Confirm { icon, ..q.clone() })
     p.asking = action.clone()
     p.about = item.clone()
 }
+
+/// The icon of an item that is in the list.
+priv fn Panel.icon_of(p: Panel, item: str) -> cae.Icon {
+    let at = p.view.index_of(item) ?? return .None
+    if p.view.item(at) is .Some(it) { it.icon.clone() } else { .None }
+}
+
+/// The screen's scale and the text size together, in 12000ths: see `cae.render.real`.
+pub fn Panel.scale(p: Panel) -> i32 needs { cae.Shell } { cae.Shell.scale() * p.ui.text_percent }
 
 /// Lay out and show what the panel holds now.
 pub fn Panel.paint(mut p: Panel, t: cae.Theme) needs { cae.Shell, cae.render.Icons } fails { cae.Failed } {
@@ -143,7 +159,7 @@ pub fn Panel.handle(mut p: Panel, mut c: Deck, e: cae.Event) -> cae.Effect needs
             if p.ui.ask is .Some(_) {
                 dialog_key(mut p, mut c, key)
             } else if p.ui.menu is .Some(menu) {
-                menu_key(mut p, mut c, menu.actions.clone(), key, mods)
+                menu_key(mut p, mut c, menu.clone(), key, text, mods)
             } else if p.view.form is .Some(f) {
                 form_key(mut p, mut c, f.clone(), key, text, mods)
             } else {
@@ -162,9 +178,17 @@ pub fn Panel.handle(mut p: Panel, mut c: Deck, e: cae.Event) -> cae.Effect needs
             .None
         }
         .Scroll { dy } => {
-            if p.ui.ask is .None && p.ui.menu is .None {
-                let scale = cae.Shell.scale()
-                let total = p.spare + dy * 120
+            if p.ui.ask is .None && p.ui.menu is .Some(menu) {
+                let row = p.scale() * 44
+                let total = p.menu_spare + dy * 12000
+                p.menu_spare = total % row
+                let most = menu.actions.len().saturating_sub(cae.render.MENU_ROWS).to_i64()
+                let top = std.num.clamp(p.ui.menu_top.to_i64() + (total / row).to_i64(), 0, most).to_u64()
+                p.ui.menu_top = top
+                p.ui.menu_at = std.num.clamp(p.ui.menu_at, top, top + cae.render.MENU_ROWS - 1)
+            } else if p.ui.ask is .None {
+                let scale = p.scale()
+                let total = p.spare + dy * 12000
                 p.spare = total % scale
                 p.ui.scroll = cae.render.clamp_scroll(p.metrics, p.view, p.ui.scroll + total / scale)
             }
@@ -179,19 +203,19 @@ pub fn Panel.handle(mut p: Panel, mut c: Deck, e: cae.Event) -> cae.Effect needs
 priv fn Panel.may_repeat(p: Panel, key: str, text: str, mods: cae.Mods) -> bool {
     match key {
         "Up" | "Down" | "Left" | "Right" | "PageUp" | "PageDown" | "Backspace" => return true
-        "J" | "K" | "W" if mods == (cae.Mods { ctrl: true }) => return true
+        "J" | "N" | "P" | "W" if mods == (cae.Mods { ctrl: true }) => return true
         _ => {}
     }
-    let typing = if p.view.form is .Some(f) { !f.editing.is_empty() } else { true }
+    let typing = if p.view.form is .Some(f) { !f.editing.is_empty() } else { p.ui.ask is .None }
     typing && !text.is_empty()
 }
 
 /// 1 for a key that moves down, -1 for one that moves up, else 0.
 priv fn direction(key: str, mods: cae.Mods) -> i64 {
     let ctrl = mods.ctrl && !mods.shift
-    if key == "Down" || (key == "J" && ctrl) {
+    if key == "Down" || ((key == "J" || key == "N") && ctrl) {
         1
-    } else if key == "Up" || (key == "K" && ctrl) {
+    } else if key == "Up" || (key == "P" && ctrl) {
         0 - 1
     } else {
         0
@@ -249,10 +273,30 @@ priv fn toggle_menu(mut p: Panel, c: Deck) {
     }
     let actions = p.actions(c, item)
     if !actions.is_empty() && p.view.item(p.ui.at) is .Some(it) {
-        p.ui.menu = .Some(cae.render.Menu { title: it.title.clone(), actions })
-        p.ui.menu_at = 0
+        p.ui.menu = .Some(cae.render.Menu { title: it.title.clone(), all: actions.clone(), actions })
+        p.menu_to(0)
         p.about = item
     }
+}
+
+/// Select an action, and move the menu as little as that needs.
+priv fn Panel.menu_to(mut p: Panel, at: u64) {
+    p.ui.menu_at = at
+    p.menu_spare = 0
+    p.ui.menu_top = std.num.clamp(p.ui.menu_top, (at + 1).saturating_sub(cae.render.MENU_ROWS), at)
+}
+
+/// Open the filter menu, with the present choice selected.
+priv fn filter_menu(mut p: Panel) {
+    let actions = [cae.Action { id: "filter:$i", title: p.view.filters[i].clone() } for i in 0..p.view.filters.len()]
+    p.ui.menu = .Some(cae.render.Menu { all: [], actions, filter: true })
+    p.menu_to(p.view.filter)
+    p.about = ""
+}
+
+/// What opens and closes the Actions menu.
+priv fn menu_opener(key: str, mods: cae.Mods) -> bool {
+    (key == "K" || key == "B") && mods == (cae.Mods { ctrl: true })
 }
 
 priv fn dialog_key(mut p: Panel, mut c: Deck, key: str) -> cae.Effect needs { cae.Disk } {
@@ -269,17 +313,45 @@ priv fn confirmed(mut p: Panel, mut c: Deck) -> cae.Effect needs { cae.Disk } {
 }
 
 priv fn menu_key(
-    mut p: Panel, mut c: Deck, actions: Vec<cae.Action>, key: str, mods: cae.Mods,
+    mut p: Panel, mut c: Deck, menu: cae.render.Menu, key: str, text: str, mods: cae.Mods,
 ) -> cae.Effect needs { cae.Disk } {
-    if key == "Esc" || (key == "B" && mods.ctrl) {
+    if key == "Esc" || menu_opener(key, mods) {
         p.ui.menu = .None
         return .None
     }
     let item = p.about.clone()
-    if key == "Enter" { return act(mut p, mut c, item, actions[p.ui.menu_at]) }
-    if by_key(mut p, mut c, item, actions, key, mods) is .Some(out) { return out.clone() }
-    p.ui.menu_at = around(p.ui.menu_at, direction(key, mods), actions.len())
+    if key == "Enter" {
+        let a = menu.actions.get_cloned(p.ui.menu_at) ?? return .None
+        return act(mut p, mut c, item, a)
+    }
+    if by_key(mut p, mut c, item, menu.all, key, mods) is .Some(out) { return out.clone() }
+    let by = direction(key, mods)
+    if by != 0 && !menu.actions.is_empty() {
+        p.menu_to(around(p.ui.menu_at, by, menu.actions.len()))
+    } else if !menu.filter {
+        let query = menu.query.clone()
+        if edit(mut query, key, text, mods, 64) {
+            let actions = named(menu.all, query)
+            p.ui.menu = .Some(cae.render.Menu { title: menu.title.clone(), all: menu.all.clone(), query, actions })
+            p.menu_to(0)
+        }
+    }
     .None
+}
+
+/// The actions whose title matches what was typed, best first.
+priv fn named(all: Vec<cae.Action>, query: str) -> Vec<cae.Action> {
+    if query.trim().is_empty() { return all.clone() }
+    let entries = [cae.Entry { id: a.id.clone(), title: a.title.clone() } for a in all]
+    let out: Vec<cae.Action> = []
+    for s in cae.search.root(entries, [], cae.Config { favourites: [] }, query, 0) {
+        for it in s.items {
+            for a in all {
+                if a.id == it.id { out.push(a.clone()) }
+            }
+        }
+    }
+    out
 }
 
 priv fn list_key(mut p: Panel, mut c: Deck, key: str, text: str, mods: cae.Mods) -> cae.Effect needs { cae.Disk } {
@@ -291,7 +363,7 @@ priv fn list_key(mut p: Panel, mut c: Deck, key: str, text: str, mods: cae.Mods)
         p.refresh(mut c, false)
         return .None
     }
-    if key == "B" && mods.ctrl {
+    if menu_opener(key, mods) {
         toggle_menu(mut p, c)
         return .None
     }
@@ -303,13 +375,18 @@ priv fn list_key(mut p: Panel, mut c: Deck, key: str, text: str, mods: cae.Mods)
         "PageDown" => by = 8
         _ => {}
     }
+    if by != 0 && p.ui.compact {
+        // The rows come first: nobody can choose among what is not shown.
+        p.open = true
+        return .None
+    }
     if by != 0 {
         step(mut p, mut c, by)
         return .None
     }
-    let chips = p.view.chips.len()
-    if key == "Tab" && chips > 0 {
-        return c.run("chip:${around(p.view.chip, if mods.shift { 0 - 1 } else { 1 }, chips)}", "", p.ui.query)
+    let n = p.view.filters.len()
+    if key == "Tab" && n > 0 {
+        return c.run("filter:${around(p.view.filter, if mods.shift { 0 - 1 } else { 1 }, n)}", "", p.ui.query)
     }
     let item = p.selected()
     if !item.is_empty() && (mods.ctrl || mods.alt) {
@@ -392,7 +469,8 @@ priv fn click(mut p: Panel, mut c: Deck, x: i32, y: i32) -> cae.Effect needs { c
                 return act(mut p, mut c, item, a)
             }
         }
-        .Chip { at } => return c.run("chip:$at", "", p.ui.query)
+        .Filter => filter_menu(mut p)
+        .More => p.open = true
         .Tab { at } => return go_to_tab(mut p, mut c, at)
         .Row { at, part } => {
             p.select(mut c, at)

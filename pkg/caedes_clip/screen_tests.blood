@@ -32,7 +32,7 @@ priv fn rows_of(c: Clipboard, query: str) -> Vec<str> {
     let out: Vec<str> = []
     for s in c.view(query).sections {
         for it in s.items {
-            out.push("${s.title}|${it.title}|${it.kind}")
+            out.push("${s.title}|${it.title}")
         }
     }
     out
@@ -45,27 +45,30 @@ priv fn only(mut c: Clipboard, query: str) -> str needs { Disk } {
     if v.count() == 1 && v.item(0) is .Some(it) { it.id.clone() } else { "${v.count()} found" }
 }
 
-test "the list is grouped by day, and chips and letters narrow it" {
+test "the list is grouped by day, and filters and letters narrow it" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         let c = sample()?
         assert rows_of(c, "") == [
-            "Today|Image 1920 \u{d7} 1080|08:59"
-            "Today|name@example.com|08:00"
-            "Today|3 files from Downloads|07:00"
-            "Yesterday|Meeting moved to 4 pm, room 12|09:00"
-            "Older|example.com/desktop|12 Jan"
+            "Today|Image (1920 \u{d7} 1080)"
+            "Today|name@example.com"
+            "Today|3 files from Downloads"
+            "Yesterday|Meeting moved to 4 pm, room 12"
+            "Older|example.com/desktop"
         ]
+        c.select(id(2))
+        assert c.detail(id(2)) is .Some(d) && d.text == "Meeting moved to 4 pm,\n    room 12"
+            && d.facts == [("Source", "Editor"), ("Content type", "Text"), ("Size", "31 characters"), ("Copied", "Yesterday at 09:00")]
         assert c.view("").status == "Clipboard History" && c.view("").note == ""
         for (query, n) in [("room 12", 2u64), ("ROOM", 2), ("a plan", 3), (" 1920x1080 ", 5), ("https://ex", 1), ("png", 5), ("@example", 4)] {
             assert only(mut c, query) == id(n)
         }
         assert only(mut c, "no such thing") == "0 found" && c.view("no such thing").detail is .None
         c.look("meeting")
-        assert c.view("meeting").status == "1 result" && c.view("meeting").item(0) is .Some(it) && it.marks == 0x7f
-        for (chip, found) in [("chip:1", "2 found"), ("chip:2", id(5)), ("chip:3", id(1)), ("chip:4", id(3)), ("chip:0", "5 found")] {
-            assert c.run(chip, "", "") == .Refresh && only(mut c, "") == found
+        assert c.view("meeting").count() == 1 && c.view("meeting").item(0) is .Some(it) && it.marks == 0x7f
+        for (filter, found) in [("filter:1", "2 found"), ("filter:2", id(5)), ("filter:3", id(1)), ("filter:4", id(3)), ("filter:0", "5 found")] {
+            assert c.run(filter, "", "") == .Refresh && only(mut c, "") == found
         }
-        assert c.run("chip:5", "", "") == .None
+        assert c.run("filter:5", "", "") == .None
     }
 }
 
@@ -92,7 +95,7 @@ test "pin, delete, and delete everything else" {
         assert c.run("paste", id(4), "") == cae.Effect.Perform { action: "paste", item: id(4), value: "" }
         assert c.perform("pin", id(1), "")? == .Refresh
         c.look("")
-        assert rows_of(c, "")[0] == "Pinned|example.com/desktop|" && c.actions(id(1))[3].title == "Unpin"
+        assert rows_of(c, "")[0] == "Pinned|example.com/desktop" && c.actions(id(1))[3].title == "Unpin"
         assert c.perform("delete", id(4), "")? == .Refresh
         c.look("")
         assert c.view("").count() == 4 && c.view("").index_of(id(4)) is .None
@@ -100,7 +103,7 @@ test "pin, delete, and delete everything else" {
         assert std.sys.Fs.list(folder()?)?.len() == 1
         assert c.perform("pin", id(1), "")? == .Refresh
         c.look("")
-        assert rows_of(c, "") == ["Older|example.com/desktop|12 Jan"]
+        assert rows_of(c, "") == ["Older|example.com/desktop"]
         assert c.run("pause", "", "") == cae.Effect.Set { key: "clipboard.pause", value: "true" }
         c.paused = true
         assert c.run("pause", "", "") == cae.Effect.Set { key: "clipboard.pause", value: "false" }

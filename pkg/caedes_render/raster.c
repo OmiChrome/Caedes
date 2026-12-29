@@ -73,25 +73,40 @@ void blit_argb(int32_t x, int32_t y, int32_t w, int32_t h, int32_t stride, const
 
 // ---- shapes
 
-// Signed distance to a rounded rectangle whose top-right corner is cut by `cut`; negative inside.
-static float shape_dist(float px, float py, float w, float h, float r, float cut) {
+// Signed distance to a rounded rectangle; negative inside.
+static float shape_dist(float px, float py, float w, float h, float r) {
   float cx = fabsf(px - w / 2) - (w / 2 - r), cy = fabsf(py - h / 2) - (h / 2 - r);
-  float d = hypotf(fmaxf(cx, 0), fmaxf(cy, 0)) + fminf(fmaxf(cx, cy), 0) - r;
-  if (cut > 0) d = fmaxf(d, (px - (w - cut) - py) * 0.70710678f);
-  return d;
+  return hypotf(fmaxf(cx, 0), fmaxf(cy, 0)) + fminf(fmaxf(cx, cy), 0) - r;
+}
+static float cover(const struct op *o, int32_t i, int32_t j) {
+  return fminf(fmaxf(0.5f - shape_dist((float)i + 0.5f, (float)j + 0.5f, (float)o->w, (float)o->h, (float)o->a), 0), 1);
+}
+static uint32_t between(uint32_t a, uint32_t b, float t) {
+  uint32_t out = 0;
+  for (int s = 0; s < 32; s += 8) {
+    float x = (float)(a >> s & 255), y = (float)(b >> s & 255);
+    out |= (uint32_t)(x + (y - x) * t + 0.5f) << s;
+  }
+  return out;
+}
+// The colour of row `j`: plain, or from `color` down to `color2`, by way of `mask` at 60 percent.
+static uint32_t shade(const struct op *o, int32_t j) {
+  if (!o->color2) return premul(o->color);
+  float t = o->h > 1 ? (float)j / (float)(o->h - 1) : 0;
+  if (!o->mask) return premul(between(o->color, o->color2, t));
+  uint32_t mid = (uint32_t)o->mask;
+  return premul(t < 0.6f ? between(o->color, mid, t / 0.6f) : between(mid, o->color2, (t - 0.6f) / 0.4f));
 }
 static void fill(const struct op *o) {
-  uint32_t p = premul(o->color);
-  int32_t edge = o->a > o->b ? o->a : o->b;
   for (int32_t j = 0; j < o->h; j++) {
     int32_t y = o->y + j;
     if (y < cv.y0 || y >= cv.y1) continue;
-    if (!edge || (j >= edge && j < o->h - o->a)) { span(o->x, y, o->w, p); continue; }
-    int32_t e = edge < o->w / 2 ? edge : o->w / 2;
+    uint32_t p = shade(o, j);
+    int32_t e = j >= o->a && j < o->h - o->a ? 0 : o->a < o->w / 2 ? o->a : o->w / 2;
     for (int32_t i = 0; i < e; i++) {
-      dot(o->x + i, y, p, 0.5f - shape_dist((float)i + 0.5f, (float)j + 0.5f, (float)o->w, (float)o->h, (float)o->a, (float)o->b));
-      int32_t k = o->w - 1 - i;
-      dot(o->x + k, y, p, 0.5f - shape_dist((float)k + 0.5f, (float)j + 0.5f, (float)o->w, (float)o->h, (float)o->a, (float)o->b));
+      float c = cover(o, i, j);
+      dot(o->x + i, y, p, c);
+      dot(o->x + o->w - 1 - i, y, p, c);
     }
     span(o->x + e, y, o->w - 2 * e, p);
   }
@@ -107,10 +122,46 @@ static void stroke(const struct op *o) {
     for (int32_t i = 0; i < o->w; i++) {
       if (!full && i == t) i = o->w - t;
       if (full && i == edge && j >= t && j < o->h - t) i = o->w - edge;
-      float d = shape_dist((float)i + 0.5f, (float)j + 0.5f, (float)o->w, (float)o->h, (float)o->a, 0);
+      float d = shape_dist((float)i + 0.5f, (float)j + 0.5f, (float)o->w, (float)o->h, (float)o->a);
       float outer = fminf(fmaxf(0.5f - d, 0), 1), inner = fminf(fmaxf(0.5f - (d + lw), 0), 1);
       dot(o->x + i, y, p, outer - inner);
     }
+  }
+}
+// The light on the upper (`b` > 0) or lower edge of a rounded shape: what it covers and does not when moved by `b` rows.
+static void shine(const struct op *o) {
+  uint32_t p = premul(o->color);
+  int32_t n = (o->b < 0 ? -o->b : o->b) + o->a;
+  for (int32_t k = 0; k < n && k < o->h; k++) {
+    int32_t j = o->b > 0 ? k : o->h - 1 - k, y = o->y + j;
+    if (y < cv.y0 || y >= cv.y1) continue;
+    for (int32_t i = 0; i < o->w; i++) {
+      if (k >= n - o->a && i == o->a) i = o->w - o->a;
+      dot(o->x + i, y, p, cover(o, i, j) - cover(o, i, j - o->b));
+    }
+  }
+}
+// Blood in a glass. Its surface is flat at `b` rows from the top and climbs to the top at both sides, over `a`
+// columns, as a quarter of an ellipse. `len` 0 fills it, else the surface is a line of `len` / 64 pixels.
+static void pool(const struct op *o) {
+  struct op body = {.y = o->y, .w = o->w, .h = o->h, .a = (int32_t)o->from};  // the panel's lower corners
+  float rx = (float)o->a, ry = (float)o->b, half = (float)o->len / 128.0f;
+  int32_t flat = o->b + (o->len ? 2 : 1);
+  for (int32_t j = 0; j < o->h && (!o->len || j <= flat); j++) {
+    int32_t y = o->y + j;
+    if (y < cv.y0 || y >= cv.y1) continue;
+    uint32_t p = shade(o, j);
+    int32_t e = j <= flat || j >= o->h - body.a ? (o->a > body.a ? o->a : body.a) : 0;
+    for (int32_t i = 0; i < e; i++) {
+      float t = fmaxf(rx - (float)i - 0.5f, 0) / rx, root = __builtin_elementwise_sqrt(1 - t * t);
+      float d = ((float)j + 0.5f - ry * root) / hypotf(1, ry / rx * t / root);
+      float c = o->len ? half + 0.5f - fabsf(d) : 0.5f + d;
+      c = fminf(fmaxf(c, 0), 1) * (j > flat ? cover(&body, i, j) : 1);
+      dot(o->x + i, y, p, c);
+      dot(o->x + o->w - 1 - i, y, p, c);
+    }
+    float d = (float)j + 0.5f - ry, c = o->len ? half + 0.5f - fabsf(d) : 0.5f + d;
+    if (c > 0) span(o->x + e, y, o->w - 2 * e, c >= 1 ? p : scale(p, (uint32_t)(c * 255 + 0.5f)));
   }
 }
 // Read row by row, never mapped: mapping would charge the whole file to our memory.
@@ -133,7 +184,7 @@ static uint64_t op_hash(const struct op *o, const uint8_t *text, size_t tn) {
   uint64_t h = 0x243F6A8885A308D3u, part[sizeof *o / 8];
   _Static_assert(sizeof *o == 56, "cae.Op layout");
   memcpy(part, o, sizeof part);
-  if (o->kind != OP_IMAGE) part[5] = 0;  // where the text sits in the buffer does not matter
+  if (o->kind == OP_TEXT || o->kind == OP_PATH) part[5] = 0;  // where the text sits in the buffer does not matter
   for (size_t i = 0; i < sizeof part / 8; i++) h = mix(h, part[i]);
   if ((o->kind == OP_TEXT || o->kind == OP_PATH) && o->from <= tn && o->len <= tn - o->from) {
     const uint8_t *s = text + o->from;
@@ -189,6 +240,8 @@ uint64_t cae_raster(uint64_t px, int32_t w, int32_t h, const struct op *ops, siz
       switch (o->kind) {
         case OP_FILL: fill(o); break;
         case OP_STROKE: stroke(o); break;
+        case OP_SHINE: shine(o); break;
+        case OP_POOL: pool(o); break;
         case OP_IMAGE: image(o); break;
         case OP_TEXT: if (o->from <= tn && o->len <= tn - o->from) text_draw(o, text + o->from); break;
         case OP_PATH: if (o->from <= tn && o->len <= tn - o->from) path_draw(o, (const char *)text + o->from); break;

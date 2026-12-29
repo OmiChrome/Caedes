@@ -10,7 +10,7 @@ report="file:$HOME/Documents/2026/quarterly report 100%.txt"
 "$bin" show; expect shown 1
 for _ in $(seq 150); do pgrep -P "$pid" >/dev/null || break; sleep 0.02; done; ls -lA "$XDG_CACHE_HOME/caedes" >&2
 # Root search shows files from three letters on.
-typed qua; expect item "$report"; expect count 1; shot home-files; key escape
+typed qua; expect item "$report"; expect count 2; shot home-files; key escape
 # The screen of its own, its chips, and a file made since, once the index is old.
 "$bin" files; expect screen files; typed report; expect item "$report"; expect count 1; shot files
 key tab; expect count 0; key tab; expect count 1; key tab; expect count 0; key ctrl+u; typed harb; expect item "file:$HOME/Pictures/harbour.png"; key tab
@@ -21,7 +21,7 @@ for _ in $(seq 100); do [ -s "$HOME/opened" ] && break; sleep 0.02; done
 # Without a search, what was opened here before.
 "$bin" files; expect query ""; expect item "$report"; shot files-before
 # Copied as a file, for a file manager.
-key ctrl+b; for _ in $(seq 8); do case $(get menu) in *"opy file"*) break;; esac; key down; sleep 0.05; done; case $(get menu) in *"opy file"*) ;; *) fail "no action to copy the file";; esac
+key ctrl+b; for _ in $(seq 8); do case $(get menu) in *"Copy File"*) break;; esac; key down; sleep 0.05; done; case $(get menu) in *"Copy File"*) ;; *) fail "no action to copy the file";; esac
 key return; expect shown 0; wl-paste -l | grep -qx text/uri-list || fail "not offered as a file: $(wl-paste -l | xargs)"
 [ "$(wl-paste -t text/uri-list | tr -d '\r\n')" = "file://$HOME/Documents/2026/quarterly%20report%20100%25.txt" ] || fail "copied '$(wl-paste -t text/uri-list)'"
 [ -z "$(find "$XDG_CACHE_HOME/caedes" "$XDG_DATA_HOME/caedes" -type f -name '*file*' -perm /077)" ] || fail "others may read what files there are"

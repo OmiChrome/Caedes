@@ -190,7 +190,7 @@ static void match(FcPattern *p, struct answer *a) {
     strcpy(a->vars, (char *)s);
 }
 static void find_main(const char *name, struct answer *a) {
-  static const int weight[MAIN] = {FC_WEIGHT_REGULAR, FC_WEIGHT_MEDIUM, FC_WEIGHT_BOLD};
+  static const int weight[MAIN] = {FC_WEIGHT_REGULAR, FC_WEIGHT_MEDIUM, FC_WEIGHT_SEMIBOLD};
   for (int i = 0; i < MAIN; i++) {
     FcPattern *p = FcNameParse((const FcChar8 *)name);
     if (!p && !(p = FcPatternCreate())) return;

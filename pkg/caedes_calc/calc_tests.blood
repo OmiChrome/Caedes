@@ -14,7 +14,7 @@ priv fn misses(cases: [(str, str)]) -> str {
 }
 
 test "cards" {
-    assert answer("12 ft in cm") == .Some(cae.Hero { from: "12 ft in cm", from_note: "Feet to centimetres", to: "365.76 cm", to_note: "Centimetres" })
+    assert answer("12 ft in cm") == .Some(cae.Hero { from: "12 ft", from_note: "Feet", to: "365.76 cm", to_note: "Centimetres" })
     assert plain("12 ft in cm") == "365.76"
     assert answer("  2 *  (3 + 1000000 ") == .Some(cae.Hero { from: "2 * (3 + 1000000)", from_note: "Question", to: "2,000,006", to_note: "Answer" })
     assert plain("2*(3+1000000") == "2000006"

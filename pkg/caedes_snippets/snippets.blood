@@ -3,7 +3,7 @@
 namespace cae.snippets
 
 const PREFIX: str = "snip:"
-/// Bytes of a preview: more than its 14 lines can show.
+/// Bytes of a preview: more than its lines can show.
 const PREVIEW: u64 = 2048
 const MAX_KEYWORD: u64 = 32
 
@@ -13,6 +13,8 @@ pub struct Snippets {
     priv now: u64
     priv offset: i32
     priv clipboard: str
+    /// How often each was used, as `snip:NAME`.
+    pub uses: Vec<cae.Use> = []
     /// The form, while it is open.
     priv draft: Option<Draft> = .None
 }
@@ -54,7 +56,7 @@ pub fn quick(query: str, max: u64) -> Vec<cae.Item> needs { std.sys.Fs, std.sys.
         return out
     }
     let (all, _) = load()
-    for it in move found(all, query) {
+    for it in move found(all, query, false) {
         if out.len() < max {
             out.push(move it)
         }
@@ -63,7 +65,8 @@ pub fn quick(query: str, max: u64) -> Vec<cae.Item> needs { std.sys.Fs, std.sys.
 }
 
 /// Best first, at most `cae.MAX_ITEMS`. The keyword works like an alias: typed out, it comes first.
-priv fn found(all: Vec<Snippet>, query: str) -> Vec<cae.Item> {
+/// `inside` also looks for the words in the text.
+priv fn found(all: Vec<Snippet>, query: str, inside: bool) -> Vec<cae.Item> {
     let entries: Vec<cae.Entry> = Vec.with_capacity(all.len())
     let keywords = cae.Config {}
     for s in all {
@@ -71,7 +74,8 @@ priv fn found(all: Vec<Snippet>, query: str) -> Vec<cae.Item> {
         if !s.keyword.is_empty() {
             keywords.aliases.push(cae.Alias { item: id.clone(), name: s.keyword.clone() })
         }
-        entries.push(cae.Entry { id, title: s.name.clone(), icon: .Line("text"), kind: "Snippet" })
+        let words = if inside { s.text[0..s.text.floor_char_boundary(std.num.min(s.text.len(), PREVIEW))].clone() } else { "" }
+        entries.push(cae.Entry { id, title: s.name.clone(), icon: .Line("text"), kind: "Snippet", keywords: words })
     }
     let out: Vec<cae.Item> = []
     for section in move cae.search.root(entries, [], keywords, query, 0) {
@@ -96,53 +100,46 @@ pub impl cae.Command for Snippets {
         if c.draft is .Some(d) {
             return cae.View { status: "Snippets", form: .Some(d.form(query)) }
         }
-        let items = if query.trim().is_empty() { c.by_name() } else { found(c.all, query) }
+        let items = if query.trim().is_empty() { c.by_name() } else { found(c.all, query, true) }
         for it in mut items {
             it.kind = ""
+            it.alias = ""
         }
         let detail: Option<cae.Detail> = .None
-        let note = if c.all.len() > items.len() && query.trim().is_empty() { "${items.len()} of ${c.all.len()}" } else { "${items.len()}" }
+        let note = if c.all.len() > items.len() && query.trim().is_empty() { "${items.len()} of ${c.all.len()}" } else { "" }
         let title = "Snippets"
         if items.is_empty() {
             title = if c.all.is_empty() { "No snippets yet" } else { "Nothing found" }
             note = ""
-            items.push(cae.Item { id: "new", title: "New snippet", icon: .Line("text") })
+            items.push(cae.Item { id: "new", title: "New Snippet", icon: .Line("text") })
         } else {
             // The panel asks `detail` for the selected one; this makes room for it.
             detail = .Some(cae.Detail {})
         }
         cae.View {
             status: "Snippets"
-            placeholder: "Search snippets..."
+            placeholder: "Search snippets by name, keyword or text..."
             sections: [cae.Section { title, note, items }]
             detail
             note: if c.warnings.is_empty() { "" } else { c.warnings[0].clone() }
         }
     }
 
-    /// The text filled in, and quiet facts.
+    /// The text as it is written: what will be filled in shows as caps.
     fn detail(c: Snippets, item: str) -> Option<cae.Detail> {
         let .Some(s) = c.get(item) else { return .None }
-        let start = s.text[0..s.text.floor_char_boundary(std.num.min(s.text.len(), PREVIEW))]
-        let clip = c.clipboard[0..c.clipboard.floor_char_boundary(std.num.min(c.clipboard.len(), PREVIEW))]
-        // A new UUID comes with each use, so none is shown.
-        let text = expand(start, c.now, c.offset, clip, "{uuid}")
-        text = text[0..text.floor_char_boundary(std.num.min(text.len(), PREVIEW))].clone()
-        let count: u64 = 0
-        for b in std.bytes.of_str(s.text) {
-            if b & 0xc0 != 0x80 {
-                count += 1
-            }
-        }
-        let facts = ["Text", if count == 1 { "1 character" } else { "$count characters" }].to_vec()
+        let text = s.text[0..s.text.floor_char_boundary(std.num.min(s.text.len(), PREVIEW))].clone()
+        let facts = [("Name", s.name.clone())].to_vec()
         if !s.keyword.is_empty() {
-            facts.push("Keyword ${s.keyword}")
+            facts.push(("Keyword", s.keyword.clone()))
         }
-        .Some(cae.Detail { text, facts })
+        let n = if c.uses.find_index({ u => u.id == item }) is .Some(i) { c.uses[i].count } else { 0 }
+        facts.push(("Used", if n == 0 { "Not yet" } else if n == 1 { "Once" } else { "$n times" }))
+        .Some(cae.Detail { text, blanks: true, facts })
     }
 
     fn actions(c: Snippets, item: str) -> Vec<cae.Action> {
-        let new = cae.Action { id: "new", title: "New snippet", icon: .Line("text"), keys: "Ctrl+N" }
+        let new = cae.Action { id: "new", title: "New Snippet", icon: .Line("text"), keys: "Ctrl+Shift+N" }
         if item == "new" {
             return [new]
         }

@@ -3,13 +3,15 @@
 namespace cae.emoji
 
 const PREFIX: str = "emoji:"
-/// Emoji shown of `Most used` and of each of the nine groups when nothing is typed: together `cae.MAX_ITEMS`.
+/// Emoji shown of `Frequently Used` and of each of the nine groups when nothing is typed: together `cae.MAX_ITEMS`.
 const EACH: u64 = 40
 
 pub struct Emoji {
     /// How often each emoji was used, by its plain form.
     priv used: Map<str, cae.Use>
     priv tone: u32
+    /// 0 for all, or the group to show alone, counted from 1.
+    priv group: u64 = 0
 }
 
 /// `uses` may hold other things too: only ids `emoji:CHARS` count. `tone` is 0 for plain yellow, or 1 to 5
@@ -29,11 +31,13 @@ pub impl cae.Command for Emoji {
         let words = words_of(query)
         let alone = find_chars(query)
         cae.View {
-            status: "Emoji"
+            status: "Search Emoji"
             placeholder: "Search emoji..."
-            columns: 10
+            filters: filters()
+            filter: c.group
+            columns: 8
             sections: if alone is .Some(line) {
-                [cae.Section { title: "Results", note: "1", items: [line.item(c.tone)] }]
+                [cae.Section { title: "Results", items: [line.item(c.tone)] }]
             } else if words.is_empty() {
                 c.all()
             } else {
@@ -47,7 +51,7 @@ pub impl cae.Command for Emoji {
         let out = [
             cae.Action { id: "use", title: cae.USE, icon: .Line("smile") }
             cae.Action { id: "copy", title: "Copy", icon: .Line("copy"), keys: "Ctrl+Enter" }
-            cae.Action { id: "name", title: "Copy name", icon: .Line("text"), keys: "Ctrl+Shift+C" }
+            cae.Action { id: "name", title: "Copy Name", icon: .Line("text"), keys: "Ctrl+Shift+C" }
         ].to_vec()
         if line.rule() != 0 {
             for n in 0..TONES.len() {
@@ -61,6 +65,10 @@ pub impl cae.Command for Emoji {
 
     fn run(mut c: Emoji, action: str, item: str, query: str) -> cae.Effect {
         let _ = query.len()
+        if (try std.text.strip_prefix(action, "filter:")) is .Ok(n) {
+            c.group = std.num.parse_u64(n) ?? 0
+            return .Refresh
+        }
         for n in 0..TONES.len() {
             if action == "tone:$n" {
                 c.tone = n.to_u32()
@@ -89,11 +97,23 @@ priv struct Hit {
     score: i32
 }
 
-/// The first of each group, after those used most.
+/// `All`, then the names of the groups.
+priv fn filters() -> Vec<str> {
+    let out = ["All"].to_vec()
+    let lines = Lines {}
+    while lines.next() is .Some(line) {
+        if line.kind == .Group {
+            out.push(line.text(TABLE).to_owned())
+        }
+    }
+    out
+}
+
+/// The first of each group, after those used most, or all of the one group that was chosen.
 priv fn Emoji.all(c: Emoji) -> Vec<cae.Section> {
     let often: Vec<(Line, cae.Use)> = []
     let lines = Lines {}
-    while !c.used.is_empty() && lines.next() is .Some(line) {
+    while c.group == 0 && !c.used.is_empty() && lines.next() is .Some(line) {
         if line.kind == .Emoji && (try c.used.get_str(line.chars(TABLE))) is .Ok(u) {
             often.push((line, u.clone()))
         }
@@ -102,30 +122,29 @@ priv fn Emoji.all(c: Emoji) -> Vec<cae.Section> {
         if a.1.count != b.1.count { b.1.count.cmp(a.1.count) } else { b.1.last.cmp(a.1.last) }
     }
     often.truncate(EACH)
-    let out: Vec<cae.Section> = [cae.Section { title: "Most used", items: [o.0.item(c.tone) for o in often] }]
+    let out: Vec<cae.Section> = [cae.Section { title: "Frequently Used", items: [o.0.item(c.tone) for o in often] }]
     let counts: Vec<u64> = [0]
+    let each = if c.group == 0 { EACH } else { cae.MAX_ITEMS }
     lines = Lines {}
     while lines.next() is .Some(line) {
         let last = out.len() - 1
         if line.kind == .Group {
             out.push(cae.Section { title: line.text(TABLE).to_owned(), items: [] })
             counts.push(0)
-        } else if line.kind == .Emoji {
+        } else if line.kind == .Emoji && (c.group == 0 || c.group == last) {
             counts[last] += 1
             // An id may stand in one place only, or the selection would jump between them.
-            if out[last].items.len() < EACH && !often.any({ o => o.0.start == line.start }) {
+            if out[last].items.len() < each && !often.any({ o => o.0.start == line.start }) {
                 out[last].items.push(line.item(c.tone))
             }
         }
     }
     for i in 1..out.len() {
-        if out[i].items.len() == EACH {
-            out[i].note = "$EACH of ${counts[i]}. Type ${first_word(out[i].title)} to see all"
+        if out[i].items.len() == each && counts[i] > each {
+            out[i].note = "$each of ${counts[i]}"
         }
     }
-    if often.is_empty() {
-        let _ = try out.remove(0)
-    }
+    out.retain({ s => !s.items.is_empty() })
     out
 }
 
@@ -144,9 +163,8 @@ priv fn Emoji.find(c: Emoji, words: Vec<cae.search.Word>, typed: str) -> Vec<cae
         return []
     }
     hits.sort_by { (a: Hit, b: Hit) -> Ordering => if a.score != b.score { b.score.cmp(a.score) } else { a.line.start.cmp(b.line.start) } }
-    let note = "${hits.len()}"
     hits.truncate(cae.MAX_ITEMS)
-    [cae.Section { title: "Results", note, items: [h.line.item(c.tone) for h in hits] }]
+    [cae.Section { title: "Results", items: [h.line.item(c.tone) for h in hits] }]
 }
 
 /// Every emoji that fits all words: by its name, or for less by a keyword or the name of its group.
@@ -158,7 +176,14 @@ priv fn Emoji.hits(c: Emoji, words: Vec<cae.search.Word>, typed: str, loose: boo
     let group = Vec.filled(words.len(), 0i32)
     let subgroup = Vec.filled(words.len(), 0i32)
     let lines = Lines {}
+    let at: u64 = 0
     while lines.next() is .Some(line) {
+        if line.kind == .Group {
+            at += 1
+        }
+        if c.group != 0 && c.group != at {
+            continue
+        }
         let sum: i32 = 0
         let from = if line.kind == .Emoji { line.chars_end() + 1 } else { line.start + 1 }
         let to = if line.kind == .Emoji { line.name_end() } else { line.end }

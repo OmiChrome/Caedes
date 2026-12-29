@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <linux/input-event-codes.h>
+#include <math.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +13,7 @@
 #include <unistd.h>
 #include "shell.h"
 #include "protocols/cursor-shape-v1.h"
+#include "protocols/ext-background-effect-v1.h"
 #include "protocols/fractional-scale-v1.h"
 #include "protocols/keyboard-shortcuts-inhibit-unstable-v1.h"
 #include "protocols/presentation-time.h"
@@ -28,6 +30,9 @@ enum { MARGIN = 40, SHADOW_DIV = 8, RING = 64, SHOW_MS = 2000 };
 // Same layout as `cae.shell.RawEvent`.
 struct event { uint32_t kind; int32_t x, y; uint32_t mods, sym, latin; uint8_t text[8]; };
 
+int32_t cae_wl_blurs(void);
+static void draw_shadow(void);
+
 static struct {
   struct wl_display *dpy;
   struct wl_registry *reg;
@@ -42,6 +47,8 @@ static struct {
   struct wp_single_pixel_buffer_manager_v1 *pixel;
   struct zwp_keyboard_shortcuts_inhibit_manager_v1 *inhibit;
   struct xdg_activation_v1 *activation;
+  struct ext_background_effect_manager_v1 *effects;
+  bool can_blur;
   struct wp_presentation *presentation;
   struct wl_keyboard *keyboard;
   struct wl_pointer *pointer;
@@ -54,6 +61,8 @@ static struct {
   struct wp_viewport *root_view, *panel_view, *dim_view;
   struct wp_fractional_scale_v1 *root_scale;
   struct zwp_keyboard_shortcuts_inhibitor_v1 *inhibitor;
+  struct ext_background_effect_surface_v1 *blur;
+  int32_t glass;  // the radius of the corners, 0 for a solid panel
   struct wl_buffer *dim_buf;  // made, not yet attached
   bool configured, dim_configured, focused, on_panel, held, closed, want_paint;
   bool sway, insisted;  // insisted: Sway holds the keyboard for us, and moving it about is no reason to close
@@ -61,6 +70,7 @@ static struct {
   bool had_keys;        // the keyboard has been on the panel since it went up
   bool entered;  // the keyboard is on one of our surfaces, also one that is being destroyed
   int32_t w, h;  // design units
+  int32_t room_w, room_h;  // of the whole screen, 0 before the first opening
   int32_t scale120;
   // KWin keeps a buffer until another replaces it, so changes need a second one. It is made only
   // when something changes while the panel is open.
@@ -254,6 +264,18 @@ static const struct wl_seat_listener seat_l = {seat_caps, seat_name};
 
 // ---- globals
 
+static void effects_can(void *d, struct ext_background_effect_manager_v1 *m, uint32_t what) {
+  (void)d; (void)m;
+  bool can = what & EXT_BACKGROUND_EFFECT_MANAGER_V1_CAPABILITY_BLUR;
+  bool other = can != g.can_blur;
+  g.can_blur = can;
+  if (!other || !g.root || !g.configured) return;
+  draw_shadow();
+  if (!g.held) wl_surface_commit(g.root);
+  push(PAINT);
+}
+static const struct ext_background_effect_manager_v1_listener effects_l = {effects_can};
+
 static void reg_add(void *d, struct wl_registry *r, uint32_t n, const char *i, uint32_t v) {
   (void)d;
 #define BIND(field, iface, max) \
@@ -269,6 +291,9 @@ static void reg_add(void *d, struct wl_registry *r, uint32_t n, const char *i, u
   BIND(presentation, wp_presentation, 1);
   BIND(inhibit, zwp_keyboard_shortcuts_inhibit_manager_v1, 1);
   BIND(activation, xdg_activation_v1, 1);
+  bool had_effects = g.effects;
+  BIND(effects, ext_background_effect_manager_v1, 1);
+  if (g.effects && !had_effects) ext_background_effect_manager_v1_add_listener(g.effects, &effects_l, NULL);
   bool had = g.seat;
   BIND(seat, wl_seat, 4);
 #undef BIND
@@ -329,6 +354,8 @@ static void draw_shadow(void) {
       float top = m + 1.0f, bottom = (float)h - m + 1.0f;  // the light comes from above
       float dy = fy < top ? top - fy : fy > bottom ? fy - bottom : 0;
       float t = 1.0f - (dx * dx + dy * dy) / (m * m);
+      // Glass must not darken by its own shadow.
+      if (cae_wl_blurs() && dx == 0 && fy > m && fy < (float)h - m) t = 0;
       p[y * w + x] = t > 0 ? (uint32_t)(t * t * 0.45f * 255.0f) << 24 : 0;
     }
   munmap(p, len);
@@ -356,6 +383,9 @@ static void ls_conf(void *d, struct zwlr_layer_surface_v1 *s, uint32_t serial, u
     g.configured = true;
     return;
   }
+  if (g.dim_configured && !g.held && (g.room_w != (int32_t)w || g.room_h != (int32_t)h)) push(PAINT);
+  g.room_w = (int32_t)w;
+  g.room_h = (int32_t)h;
   wp_viewport_set_destination(g.dim_view, w ? (int32_t)w : 1, h ? (int32_t)h : 1);
   if (g.dim_configured && !g.held) wl_surface_commit(g.dim);
   g.dim_configured = true;
@@ -384,6 +414,7 @@ void cae_wl_hide(void) {
   if (!g.dpy) return;
   cae_wl_grab(0);
 #define DROP(field, destroy) if (g.field) { destroy(g.field); g.field = NULL; }
+  DROP(blur, ext_background_effect_surface_v1_destroy)
   DROP(root_scale, wp_fractional_scale_v1_destroy)
   DROP(panel_view, wp_viewport_destroy)
   DROP(root_view, wp_viewport_destroy)
@@ -408,7 +439,7 @@ static void lost_display(void) {
   cae_clip_lost();
   cae_paste_lost();
   void *all[] = {g.keyboard, g.pointer, g.seat, g.comp, g.subcomp, g.shm, g.layer, g.viewporter, g.fractional,
-                 g.cursors, g.pixel, g.inhibit, g.activation, g.presentation, g.reg};
+                 g.cursors, g.pixel, g.inhibit, g.activation, g.presentation, g.effects, g.reg};
   for (size_t i = 0; i < sizeof all / sizeof *all; i++)
     if (all[i]) wl_proxy_destroy(all[i]);
   xkb_state_unref(g.state);
@@ -505,6 +536,11 @@ static void make_dim(uint32_t c) {
   g.dim_buf = wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(g.pixel, channel(c, 16), channel(c, 8), channel(c, 0),
                                                                        (c >> 24) * 0x01010101u);
   wl_buffer_add_listener(g.dim_buf, &once_l, NULL);
+  if (!c) {
+    struct wl_region *none = wl_compositor_create_region(g.comp);
+    wl_surface_set_input_region(g.dim, none);
+    wl_region_destroy(none);
+  }
   wl_surface_commit(g.dim);
 }
 static void make_panel(void) {
@@ -523,17 +559,34 @@ static void make_panel(void) {
   g.root_scale = wp_fractional_scale_manager_v1_get_fractional_scale(g.fractional, g.root);
   wp_fractional_scale_v1_add_listener(g.root_scale, &fs_l, NULL);
 }
+// Ask for a blurred desktop behind the panel, row by row in its corners so that nothing sticks out of them.
+static void set_glass(void) {
+  if (!g.effects) return;
+  if (!g.blur) g.blur = ext_background_effect_manager_v1_get_background_effect(g.effects, g.root);
+  struct wl_region *r = wl_compositor_create_region(g.comp);
+  for (int32_t y = 0; g.glass && y < g.glass; y++) {
+    float up = (float)(g.glass - y) - 0.5f, k = (float)g.glass;
+    int32_t in = (int32_t)ceilf(k - __builtin_elementwise_sqrt(k * k - up * up));
+    wl_region_add(r, MARGIN + in, MARGIN + y, g.w - 2 * in, 1);
+    wl_region_add(r, MARGIN + in, MARGIN + g.h - 1 - y, g.w - 2 * in, 1);
+  }
+  if (g.glass) wl_region_add(r, MARGIN, MARGIN + g.glass, g.w, g.h - 2 * g.glass);
+  ext_background_effect_surface_v1_set_blur_region(g.blur, r);
+  wl_region_destroy(r);
+}
 static bool placed(void) { return g.closed || (g.configured && (!g.dim_buf || g.dim_configured)); }
 
 // Show an empty panel, or give the one that is up another size. 0 done, 1 no display, 2 no layer-shell,
-// 3 the desktop gave it no place. `dim` is straight 0xAARRGGBB laid over the whole screen; 0 leaves it out.
-int32_t cae_wl_show(int32_t w, int32_t h, uint32_t dim) {
+// 3 the desktop gave it no place. `dim` is straight 0xAARRGGBB laid over the whole screen. It is always there, for it tells how
+// large the screen is: 1 is clear and only hears clicks, 0 does not even that.
+int32_t cae_wl_show(int32_t w, int32_t h, uint32_t dim, int32_t glass) {
   int32_t rc = cae_wl_connect();
   if (rc) return rc;
-  if (g.root && g.w == w && g.h == h) return 0;
+  if (g.root && g.w == w && g.h == h && g.glass == glass) return 0;
+  g.glass = glass;
   g.w = w;
   g.h = h;
-  if (!g.root && dim && g.pixel) make_dim(dim);
+  if (!g.root && g.pixel) make_dim(dim);
   if (!g.root) make_panel();
   g.configured = false;
   zwlr_layer_surface_v1_set_size(g.root_layer, (uint32_t)(w + 2 * MARGIN), (uint32_t)(h + 2 * MARGIN));
@@ -556,6 +609,7 @@ int32_t cae_wl_show(int32_t w, int32_t h, uint32_t dim) {
     g.dim_buf = NULL;  // `once_release` destroys it
   }
   draw_shadow();
+  set_glass();
   // The dimming and the shadow go up with the first frame of the panel. Sent now, they would take
   // the next screen refresh, and the panel would wait for the one after.
   g.held = true;
@@ -563,6 +617,9 @@ int32_t cae_wl_show(int32_t w, int32_t h, uint32_t dim) {
   push(PAINT);
   return 0;
 }
+// CAEDES_GLASS makes the panel see-through where nothing blurs, for pictures only.
+int32_t cae_wl_blurs(void) { return g.glass && (g.can_blur || getenv("CAEDES_GLASS")); }
+int32_t cae_wl_room(int32_t high) { return high ? g.room_h : g.room_w; }
 int32_t cae_wl_shown(void) { return g.root != NULL; }
 int32_t cae_wl_scale(void) { return g.scale120; }
 

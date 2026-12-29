@@ -153,7 +153,7 @@ priv fn drawable(cut: [u8]) -> str {
 }
 
 priv fn picture_title(r: Rec) -> str {
-    if r.wide == 0 { "${picture_name(r.format)} image" } else { "Image ${r.wide} \u{d7} ${r.high}" }
+    if r.wide == 0 { "${picture_name(r.format)} image" } else { "Image (${r.wide} \u{d7} ${r.high})" }
 }
 
 /// `report.pdf`, or `3 files from Downloads`. `names` has one path per line.

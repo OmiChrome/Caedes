@@ -57,7 +57,7 @@ static float distance(const struct shape *p, float x, float y) {
     float ex = x - s->x0 - t * dx, ey = y - s->y0 - t * dy, d = ex * ex + ey * ey;
     if (d < best) best = d;
   }
-  return sqrtf(best);
+  return __builtin_elementwise_sqrt(best);
 }
 static bool inside(const struct shape *p, float x, float y) {
   bool in = false;

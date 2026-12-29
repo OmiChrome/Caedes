@@ -93,12 +93,14 @@ priv struct Shown {
 pub layer Shell.Fake: Shell, Screenless {
     let state: std.sync.Mutex<Shown> = std.sync.Mutex.new(Shown {})
 
-    fn show(width: i32, height: i32, dim: u32) fails { Failed } {
+    fn show(width: i32, height: i32, dim: u32, glass: i32) fails { Failed } {
         if state.with({ mut s => s.unplugged }) {
-            fail Failed { what: "no display for $width by $height over $dim" }
+            fail Failed { what: "no display for $width by $height over $dim, $glass" }
         }
         state.with { mut s => s.up = true }
     }
+    fn blurs() -> bool { true }
+    fn room() -> (i32, i32) { (1920, 1080) }
     fn hide() { state.with { mut s => s.up = false } }
     fn shown() -> bool { state.with { mut s => s.up } }
     fn scale() -> i32 { 120 }

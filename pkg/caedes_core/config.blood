@@ -19,9 +19,10 @@ pub struct Config {
     pub text_percent: u64 = 100
     /// Show only the search bar until something is typed.
     pub compact: bool = false
-    pub dim: bool = true
+    pub dim: bool = false
+    pub glass: Glass = .Subtle
     /// Item ids in the order shown.
-    pub favourites: Vec<str> = []
+    pub favourites: Vec<str> = ["cmd:clipboard", "cmd:windows"]
     pub aliases: Vec<Alias> = []
     /// Item ids never shown in root search.
     pub hidden: Vec<str> = []

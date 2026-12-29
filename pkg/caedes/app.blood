@@ -12,6 +12,8 @@ pub struct App {
     pub deck: Deck = Deck.new(Home {})
     pub panel: Panel = Panel {}
     pub theme: cae.Theme = cae.Theme {}
+    /// The theme on the glass that this desktop can show.
+    pub look: cae.Theme = cae.Theme {}
     pub config: cae.Config = cae.Config {}
     /// What is wrong in the settings file, and with the chosen theme and font.
     priv warnings: Vec<str> = []
@@ -134,7 +136,13 @@ priv fn App.read_theme(mut a: App) needs { World } {
         }
     }
     a.panel.metrics = a.theme.metrics
+    a.polish()
     a.dirty = true
+}
+
+/// Lay the theme on the glass the user wants, or on none where the desktop does not blur.
+priv fn App.polish(mut a: App) needs { cae.Shell } {
+    a.look = cae.theme.on_glass(a.theme, if cae.Shell.blurs() { a.config.glass } else { .Off })
 }
 
 /// Load the font again if the settings or Plasma name another one.
@@ -195,7 +203,7 @@ pub fn App.settle(mut a: App) needs { World } {
         a.files_at = now
     }
     let look = cae.apps.look(a.config.icons, a.theme)
-    let pixels = (a.theme.metrics.icon * cae.Shell.scale() + 60) / 120
+    let pixels = cae.render.real(a.theme.metrics.icon, a.panel.scale())
     let key = "$pixels $look"
     if key == a.icons_for { return }
     a.icons_for = key
@@ -289,11 +297,15 @@ pub fn App.show(mut a: App, now: u64) needs { World } fails { cae.Failed } {
     } else if !a.deck.open {
         a.fill_screen()
     }
-    a.panel.ui.text_percent = a.config.text_percent.to_i32()
     a.panel.refresh(mut a.deck, false)
     // By name, not by place: the list may be in another order now, and Enter must not do something else.
     a.panel.restore(mut a.deck, a.kept)
+    a.panel.open = false
     a.panel.ui.compact = a.compact()
+    if a.panel.ui.compact {
+        // Enter must not start a row further down that nobody sees.
+        a.panel.restore(mut a.deck, "")
+    }
     a.put_up()?
     a.dirty = true
     if a.ear.deaf {
@@ -307,16 +319,28 @@ pub fn App.show(mut a: App, now: u64) needs { World } fails { cae.Failed } {
 /// Give the panel its window, or the one it has another size.
 priv fn App.put_up(mut a: App) needs { World } fails { cae.Failed } {
     let m = a.theme.metrics
-    let dim = if a.config.dim { a.theme.colors.dim } else { 0 }
-    let done = try cae.Shell.show(m.width, if a.panel.ui.compact { m.header } else { m.height }, dim)
+    // Without dimming it is there all the same, but clear: it hears the clicks beside the panel.
+    let dim = if a.config.dim { a.theme.colors.dim } else if a.config.close_on_click { 1 } else { 0 }
+    let want = a.config.text_percent.to_i32()
+    let done: std.Result<(), cae.Failed> = .Ok(())
+    // How large the screen is, is only known with the panel up. A second round is needed on another screen.
+    for _ in 0..2 {
+        let room = cae.Shell.room()
+        let percent = cae.render.fitting(m, want, room)
+        a.panel.ui.text_percent = percent
+        let (w, h) = cae.render.window(m, a.panel.ui.compact, percent)
+        done = try cae.Shell.show(w, h, dim, if a.config.glass == .Off { 0 } else { m.radius * percent / 100 })
+        if done is .Err(_) || cae.Shell.room() == room { break }
+    }
     if done is .Err(f) {
         a.put_away()
         fail f.clone()
     }
+    a.polish()
 }
 
 priv fn App.compact(a: App) -> bool {
-    a.config.compact && a.panel.ui.query.is_empty() && a.panel.view.form is .None && !a.panel.view.back
+    a.config.compact && !a.panel.open && a.panel.ui.menu is .None && a.panel.ui.ask is .None && a.panel.ui.query.is_empty() && a.panel.view.form is .None && !a.panel.view.back
 }
 
 pub fn App.toggle(mut a: App, now: u64) needs { World } fails { cae.Failed } {
@@ -436,7 +460,9 @@ priv fn App.new_settings(a: App) -> cae.settings.Settings needs { World } {
 
 priv fn App.new_snippets(a: App) -> cae.snippets.Snippets needs { World } {
     let (all, warnings) = cae.snippets.load()
-    cae.snippets.Snippets.new(all, warnings, a.deck.home.now, a.deck.home.offset, a.clip_text())
+    let s = cae.snippets.Snippets.new(all, warnings, a.deck.home.now, a.deck.home.offset, a.clip_text())
+    s.uses = a.deck.home.uses.clone()
+    s
 }
 
 /// What the open screen shows is out of date.
@@ -462,13 +488,21 @@ pub fn App.paint(mut a: App) needs { World } fails { cae.Failed } {
         a.put_up()?
     }
     a.dirty = false
-    a.panel.paint(a.theme)?
+    a.panel.paint(a.look)?
 }
 
 // ---- events, and what they lead to
 
 /// Take in one event.
 pub fn App.event(mut a: App, e: cae.Event, now: u64) needs { World } {
+    if e is .Paint {
+        // The desktop may have begun or stopped to blur.
+        a.polish()
+        // Or the screen has another size now.
+        if cae.Shell.shown() && cae.render.fitting(a.theme.metrics, a.config.text_percent.to_i32(), cae.Shell.room()) != a.panel.ui.text_percent {
+            a.hope(try a.put_up())
+        }
+    }
     if e is .Gone {
         a.ear.deaf = true
         a.put_away()
@@ -518,6 +552,11 @@ priv fn App.do(mut a: App, e: cae.Effect, now: u64) needs { World } {
             }
         }
         .Open(s) => a.go(s)
+        .Find { screen, query } => {
+            a.go(screen)
+            a.panel.ui.query = query.clone()
+            a.panel.refresh(mut a.deck, false)
+        }
         .Run(what) => a.away(now, try cae.Launcher.start(what))
         .OpenUri(uri) => {
             // The settings file is only there after the first change.
@@ -636,7 +675,7 @@ priv fn App.perform_home(a: App, action: str, item: str, value: str) -> cae.Effe
 /// What is on screen, one `name=value` per line, for tests and scripts.
 pub fn App.state(a: App) -> str needs { cae.Shell } {
     let p: view Panel = a.panel
-    let menu = if p.ui.menu is .Some(m) { m.actions[p.ui.menu_at].title.clone() } else { "" }
+    let menu = if p.ui.menu is .Some(m) { if m.actions.get_view(p.ui.menu_at) is .Some(x) { x.title.clone() } else { "" } } else { "" }
     let out = ""
     for (name, value) in [
         ("shown", if cae.Shell.shown() { "1" } else { "0" })
@@ -653,6 +692,7 @@ pub fn App.state(a: App) -> str needs { cae.Shell } {
         ("said", p.ui.said.clone())
         ("scroll", "${p.ui.scroll}")
         ("scale", "${cae.Shell.scale()}")
+        ("size", "${p.frame.width}x${p.frame.height}")
         ("theme", a.theme.id.clone())
         ("warnings", "${a.faults().len()}")
     ] {

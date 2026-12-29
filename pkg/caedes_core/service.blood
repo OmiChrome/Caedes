@@ -31,7 +31,12 @@ pub enum Event {
 /// The panel's window: `cae.shell`.
 pub service Shell {
     /// Show an empty panel of this size in design units.
-    fn show(width: i32, height: i32, dim: u32) fails { Failed };
+    /// `glass`: have the desktop blur what lies behind, for corners of this radius; 0 for a solid panel.
+    fn show(width: i32, height: i32, dim: u32, glass: i32) fails { Failed };
+    /// Whether the desktop blurs behind the panel that is up.
+    fn blurs() -> bool;
+    /// The screen the panel is on, or was last, in design units; 0 if it was never up.
+    fn room() -> (i32, i32);
     /// Hide and give back every pixel buffer.
     fn hide();
     fn shown() -> bool;

@@ -3,26 +3,33 @@ namespace cae.render
 
 priv fn rows(n: u64) -> cae.View {
     let items: Vec<cae.Item> = [cae.Item { id: "$i", title: "Row $i" } for i in 0..n]
-    cae.View { status: "", chips: ["All", "Text"], sections: [cae.Section { title: "Rows", items }] }
+    cae.View { status: "", filters: ["All", "Text"], sections: [cae.Section { title: "Rows", items }] }
 }
 
 test "a row scrolled under the header or the footer takes no clicks there" {
     provide { cae.Shell.Fake, Icons.Nothing } {
         let f = cae.Frame {}
         draw(mut f, rows(40), Ui { scroll: 45 }, cae.Theme {}, 120)
-        assert f.hit(31, 40) == .Some(.Back) && f.hit(300, 55) == .Some(.Panel)
-        assert f.hit(300, 62) == .Some(.Item { at: 0 }) && f.hit(300, 470) == .Some(.Panel)
+        assert f.hit(31, 33) == .Some(.Back) && f.hit(300, 60) == .Some(.Panel) && f.hit(850, 33) == .Some(.Filter)
+        assert f.hit(300, 66) == .Some(.Item { at: 0 }) && f.hit(300, 528) == .Some(.Item { at: 9 }) && f.hit(300, 531) == .Some(.Panel)
         for h in f.hits {
             assert h.rect.x >= 0 && h.rect.x + h.rect.w <= f.width
         }
     }
 }
 
+test "text grows only as far as the screen has room" {
+    let m = cae.Metrics {}
+    assert fitting(m, 150, (0, 0)) == 150 && fitting(m, 150, (1920, 1080)) == 150 && fitting(m, 125, (1280, 720)) == 117
+    // A screen of 1920 by 1080 at scale 2.
+    assert fitting(m, 100, (960, 540)) == 86 && fitting(m, 100, (10, 10)) == 50
+}
+
 test "scrolling shows the selection, with the heading of a first item" {
     let m = cae.Metrics {}
     let v = rows(40)
-    let end = 32 + 40 * 40 + 6 - 378
+    let end = 2 + 34 + 40 * 52 + 8 - 465
     assert scroll_to(m, v, 39, 0) == end && clamp_scroll(m, v, 9999) == end
-    assert scroll_to(m, v, 1, end) == 72 && scroll_to(m, v, 0, end) == 0
+    assert scroll_to(m, v, 1, end) == 88 && scroll_to(m, v, 0, end) == 0
     assert clamp_scroll(m, rows(3), 50) == 0 && clamp_scroll(m, rows(0), 50) == 0
 }

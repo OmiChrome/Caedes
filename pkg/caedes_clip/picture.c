@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <math.h>
 #include <png.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -193,6 +194,22 @@ static int draw_webp(const uint8_t *data, size_t n) {
   return decode(data, n, &c) ? DAMAGED : 0;
 }
 
+// Round the corners of the picture, not of the box it stands in: 8 units where the pane is 488 wide.
+static void round_off(void) {
+  int r = fit.box_w / 61;
+  if (r > fit.w / 2) r = fit.w / 2;
+  if (r > fit.h / 2) r = fit.h / 2;
+  for (int j = 0; j < r; j++)
+    for (int i = 0; i < r; i++) {
+      float x = (float)(r - i) - 0.5f, y = (float)(r - j) - 0.5f, k = (float)r + 0.5f - __builtin_elementwise_sqrt(x * x + y * y);
+      if (k >= 1) continue;
+      for (int c = 0; c < 4; c++) {
+        uint8_t *p = (uint8_t *)&fit.px[(size_t)(fit.y0 + (c & 2 ? fit.h - 1 - j : j)) * (size_t)fit.box_w + (size_t)(fit.x0 + (c & 1 ? fit.w - 1 - i : i))];
+        for (int b = 0; b < 4; b++) p[b] = k <= 0 ? 0 : (uint8_t)((float)p[b] * k);
+      }
+    }
+}
+
 // ---- the whole
 
 static int write_out(const char *to, size_t len) {
@@ -239,6 +256,7 @@ int32_t cae_clip_picture(const uint8_t *from, size_t fn, const uint8_t *to, size
              : !memcmp(data, "\xff\xd8\xff", 3) ? draw_jpeg(data, n)
              : !memcmp(data, "RIFF", 4) && !memcmp(data + 8, "WEBP", 4) ? draw_webp(data, n)
                                                                         : NO_LIBRARY;
+  if (!code) round_off();
   if (!code) code = write_out(out, len);
   // The item may have been deleted meanwhile. Who deletes it removes the item first and then looks for
   // previews, so one of us two sees this one.

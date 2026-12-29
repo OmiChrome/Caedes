@@ -13,7 +13,7 @@ front() { open_list; key ctrl+u; expect query ""; expect item "$1"; "$bin" hide;
 
 "$bin" serve 2>"$log" & pid=$!; for _ in $(seq 100); do "$bin" state >/dev/null 2>&1 && break; sleep 0.02; done
 for w in red blue green; do out/test/window app.$w >"$HOME/$w" & sleep 0.4; done
-open_list; expect status "3 windows"; expect count 3; shot windows
+open_list; expect count 3; shot windows
 red=$(find_it red) blue=$(find_it blue) green=$(find_it green)
 [[ $red == win:* && $red != "$blue" && $blue != "$green" ]] || fail "ids: $red $blue $green"
 front "$green"

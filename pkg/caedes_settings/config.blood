@@ -5,7 +5,7 @@ pub const MAX_FILE: u64 = 262144
 /// Most warnings kept; a file of nonsense should not fill the memory with them.
 priv const MAX_WARNINGS: u64 = 20
 /// The settings that hold text. `set` takes these without quotes.
-priv const TEXTS: [str; 4] = ["general.shortcut", "appearance.theme", "appearance.font", "appearance.icons"]
+priv const TEXTS: [str; 5] = ["general.shortcut", "appearance.theme", "appearance.glass", "appearance.font", "appearance.icons"]
 
 pub struct Loaded {
     pub config: cae.Config
@@ -77,6 +77,7 @@ priv fn put(mut c: cae.Config, name: str, v: cae.toml.Value) -> str {
         "appearance.text_percent" => number(mut c.text_percent, v, 80, 150)
         "appearance.compact" => switch(mut c.compact, v)
         "appearance.dim" => switch(mut c.dim, v)
+        "appearance.glass" => glass(mut c.glass, v)
         "search.favourites" => ids(mut c.favourites, v)
         "search.aliases" => aliases(mut c.aliases, v)
         "search.hidden" => ids(mut c.hidden, v)
@@ -100,6 +101,16 @@ priv fn text(mut field: str, v: cae.toml.Value) -> str {
 priv fn switch(mut field: bool, v: cae.toml.Value) -> str {
     let .Switch(on) = v else { return "must be true or false" }
     field = on
+    ""
+}
+
+priv fn glass(mut field: cae.Glass, v: cae.toml.Value) -> str {
+    match v {
+        .Text("off") => field = .Off
+        .Text("subtle") => field = .Subtle
+        .Text("clear") => field = .Clear
+        _ => return "must be \"off\", \"subtle\" or \"clear\""
+    }
     ""
 }
 

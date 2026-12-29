@@ -1,6 +1,6 @@
 # The design
 
-These pictures are the target, not what the program shows today. One picture pixel is one logical pixel. The panel is the part inside the 40 px margin; the wallpaper behind it is only there to show the glass. Where a picture and this page disagree, this page wins.
+These pictures are the target. Settings are not redrawn yet and only have the new colours; everything else is built. `tools/pictures.sh` takes the same pictures of the program. One picture pixel is one logical pixel. The panel is the part inside the 40 px margin; the wallpaper behind it is only there to show the glass. Where a picture and this page disagree, this page wins.
 
 `Main` is Home. `GlassWhite` and `GlassOff` show the glass at its limits. `Light*` show the light mode. Processes, browser tabs and the web search row are not built yet.
 

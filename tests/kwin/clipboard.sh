@@ -22,9 +22,9 @@ for _ in $(seq 100); do ls "$clip" | grep -q '^picture-' || break; sleep 0.02; d
 "$bin" clipboard; expect count 4; key tab; key tab; expect count 1; key ctrl+Return; expect shown 0; wl-paste -t image/png | cmp - "$HOME/harbour.png" || fail "the picture changed"
 # Ctrl+V in the search takes the newest text.
 "$bin" clipboard; expect query ""; key ctrl+v; expect query "https://example.com/plans"; expect count 1
-key ctrl+p; expect count 1
+key ctrl+shift+p; expect count 1
 # Pausing: nothing new is kept, and the screen says so.
-key ctrl+u; expect count 4; key ctrl+b; for _ in $(seq 8); do case $(get menu) in *"Remember nothing"*) break;; esac; key down; sleep 0.05; done
+key ctrl+u; expect count 4; key ctrl+b; for _ in $(seq 8); do case $(get menu) in *"Remember Nothing"*) break;; esac; key down; sleep 0.05; done
 key return; for _ in $(seq 100); do grep -q 'pause = true' "$XDG_CONFIG_HOME/caedes/config.toml" 2>/dev/null && break; sleep 0.02; done; grep -q 'pause = true' "$XDG_CONFIG_HOME/caedes/config.toml" || fail "not paused"
 printf 'said while paused' | copy; expect count 4; ! grep -rq 'said while paused' "$clip" || fail "kept a copy while paused"
 sed -i 's/pause = true/pause = false/' "$XDG_CONFIG_HOME/caedes/config.toml"; sleep 0.5

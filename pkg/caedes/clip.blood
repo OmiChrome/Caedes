@@ -103,7 +103,7 @@ pub fn App.want_picture(mut a: App) -> Vec<str> needs { World } {
         a.drop_pictures()
         return []
     }
-    let r = cae.render.pane(a.theme.metrics, cae.Shell.scale())
+    let r = cae.render.pane(a.theme.metrics, a.panel.scale())
     let words = a.deck.clipboard.wanted(r.w, r.h)
     a.previews = true
     let now = a.deck.clipboard.detail(a.panel.selected()) ?? return words

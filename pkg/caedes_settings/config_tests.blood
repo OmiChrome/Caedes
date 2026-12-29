@@ -6,13 +6,13 @@ test "every setting comes back as it was set, and nothing else changes" {
     let text = "# mine\n[general]\ntray = true # why\n\n[other] # not ours\nx = 1\n"
     let c = cae.Config {
         shortcut: "Alt+\"", start_at_login: true, tray: false, close_on_click: false, home_after_s: 30, theme: "nord", font: "Noto Sans", icons: "breeze"
-        text_percent: 115, compact: true, dim: false, favourites: ["app:org.kde.kate", "cmd:\"x\""], hidden: ["app:org.kde.kate", "cmd:\"x\""]
+        text_percent: 115, compact: true, dim: true, glass: .Clear, favourites: ["app:org.kde.kate", "cmd:\"x\""], hidden: ["app:org.kde.kate", "cmd:\"x\""]
         aliases: [cae.Alias { item: "app:a", name: "k" }], clip_keep: false, clip_pause: true, clip_days: 7, emoji_tone: 3
     }
     for (key, value) in [
         ("general.shortcut", c.shortcut.clone()), ("general.start_at_login", "true"), ("general.tray", "false"), ("general.close_on_click", "false")
         ("general.home_after_s", "30"), ("appearance.theme", "nord"), ("appearance.font", "Noto Sans"), ("appearance.icons", "breeze")
-        ("appearance.text_percent", "115"), ("appearance.compact", "true"), ("appearance.dim", "false"), ("search.favourites", ids.clone())
+        ("appearance.text_percent", "115"), ("appearance.compact", "true"), ("appearance.dim", "true"), ("appearance.glass", "clear"), ("search.favourites", ids.clone())
         ("search.hidden", ids), ("search.aliases", names), ("clipboard.keep", "false"), ("clipboard.pause", "true"), ("clipboard.days", "7"), ("emoji.tone", "3")
     ] {
         text = set(text, key, value)?
