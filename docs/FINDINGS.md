@@ -56,6 +56,24 @@ Official release in the same KWin, no network, no extensions, 25 December 2026.
 - Fontconfig runs in a child that sends back file names. In the process it left 0.4 MB more behind.
 - Two pixel buffers, the second made when something changes. With one, a compositor that holds on to it stops the panel from changing.
 
+**Ready-made parts, tried 29 December 2026 with Blood 0.0.26**
+
+Release builds on the same data, best of at least five runs. The rule: a package wins when it is correct and costs no more memory or time.
+
+| Package | Ours | Theirs | Kept |
+|---|---|---|---|
+| `color`, contrast of two colours | 154 ns | 12 ns, same result; loading a theme 8 instead of 27 µs, program 4.5 kB smaller | ours, see below |
+| `color`, mixing | 4.9 ns | 13.8 ns, and it mixes in linear light: other colours than the design | ours |
+| `fuzzy` | finds 39 of 39; 11.8 MB | 22 of 39, no typing slips, no other alphabets; 13.7 MB; 5 times as fast on 400 names | ours |
+| `toml` | 2.5 µs to read 295 bytes of settings; 0.42 MB | 1.4 µs for the package alone, 5.4 with the adapter that gives us line numbers; 0.62 MB; program 156 kB larger; correct | ours: less memory |
+| `watch` | 2 watches, 0.35 MB | 302 watches for the same folders, 0.86 MB; gives no descriptor to wait for | ours |
+| `image` | PNG of 12 megapixels: 19.9 MB, 306 ms | 82.5 MB, 96 ms; JPEG less exact | ours |
+| `svg` | librsvg, in a worker that ends | 13 of 30 Breeze icons wrong; 3 of 30 with the stylesheet filled in | librsvg |
+
+None is used. `color` won for contrast. Taken from the registry it needs a `package.lock` that names one exact Blood release, which we never pin, and a download where the cache is empty. Copied into `pkg/` it needs neither, but brings 1,130 lines in place of our 11, to save 19 µs when a theme is loaded. `fuzzy` was checked a second time with other names: ours found 34 of 34, theirs 13.
+
+`std.sys.Clock.zone_offset` gives the same answers as our 5 lines of C but took up to 2.7 ms, and the main loop asks at every event. Not tried: `cbor` for the notes inside settings pages (about 85 lines of ours).
+
 **Storage**
 - Plain files, no SQLite. In the first trial the clipboard took 0.11 against 0.78 ms per copy, 7 against 17 ms per cold search, 0.7 against 1.1 MB while open. Files, 100,000 names: 0.4 against 2.4 MB a search, a quarter of the disk space, and SQLite finds no scattered letters.
 - A settings file with a mistake is never written to. Changes keep comments; a list with comments inside is left to the user.
@@ -100,7 +118,7 @@ Official release in the same KWin, no network, no extensions, 25 December 2026.
 - The bus daemon applies match rules to broadcasts only. A signal sent straight to us could be forged, so those are dropped.
 - Settings pages have no keywords in their `.desktop` files; they stand in a CBOR note inside each plugin. A phone page opened on a desktop fails silently, so those are hidden.
 - Password managers mark a copy with `x-kde-passwordManagerHint` among the format names, so it is known before anything is read.
-- Breeze icons take their colour from a stylesheet that only `!important` overrides, and Blood's own SVG package drew a third of them wrong.
+- Breeze icons take their colour from a stylesheet that only `!important` overrides. Blood's SVG package draws many of them wrong, see above.
 
 **Sway**
 - Sway 1.9, which Ubuntu 24.04 has, never gives the keyboard to a panel that asks for it on demand: one could open Caedes there and not type. If no keyboard has come 150 ms after the panel went up, Caedes now asks for it exclusively, never in KWin. There a click elsewhere does not close the panel; Escape does.
